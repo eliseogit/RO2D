@@ -1,0 +1,143 @@
+-- Sprites: defines all billboard sprite types for the TDFrame 2D framework.
+-- Sprites render in both 2D topdown view (ImageLabel) and FP view (billboard projection).
+--
+-- PATTERNS SUPPORTED:
+--   Single static        — one asset, no animation, no direction
+--   Animated             — frames array + fps
+--   Directional static   — directions table, one asset per direction (1, 4, or 8 dirs)
+--   Directional animated — directions table, array of assets per direction
+--   Sprite sheet         — sheet + frameSize + directions as Vector2 offset arrays
+--
+-- FIELDS:
+--   name         (string)   display name
+--   asset        (string)   single asset ID — used when no directions/frames defined
+--   frames       (table)    array of asset IDs for non-directional animation
+--   sheet        (string)   sprite sheet asset ID — used with frameSize + directions
+--   frameSize    (Vector2)  pixel size of one frame on the sheet
+--   directions   (table)    keyed by "north"/"south"/"east"/"west" (and diagonals for 8-dir)
+--                           value is asset ID (static) or array of asset IDs (animated)
+--                           or array of Vector2 offsets (sprite sheet)
+--   fps          (number)   animation frames per second (0 or nil = no animation)
+--   animated     (boolean)  true = cycles through frames; false = static
+--   width        (number)   sprite width in tile units
+--   height       (number)   sprite height in tile units
+--   collision    (boolean)  true = blocks player movement
+--   interactable (boolean)  true = player can press Z to interact
+
+local Sprites = {}
+
+-- ============================================================
+-- EXAMPLE: Single static sprite (barrel, crate, lamp, etc.)
+-- ============================================================
+Sprites["barrel"] = {
+	name         = "Barrel",
+	asset        = "rbxassetid://YOUR_ASSET_ID_HERE",
+	width        = 1,
+	height       = 1,
+	animated     = false,
+	collision    = true,
+	interactable = false,
+}
+
+-- ============================================================
+-- EXAMPLE: Animated non-directional sprite (torch, fire, etc.)
+-- ============================================================
+Sprites["torch"] = {
+	name         = "Torch",
+	frames       = {
+		"rbxassetid://YOUR_FRAME_1_HERE",
+		"rbxassetid://YOUR_FRAME_2_HERE",
+		"rbxassetid://YOUR_FRAME_3_HERE",
+	},
+	fps          = 8,
+	width        = 0.5,
+	height       = 1,
+	animated     = true,
+	collision    = false,
+	interactable = false,
+}
+
+-- ============================================================
+-- EXAMPLE: Directional static sprite (simple NPC, sign, etc.)
+-- ============================================================
+Sprites["npc_simple"] = {
+	name         = "Villager",
+	directions   = {
+		south = "rbxassetid://YOUR_SOUTH_ASSET_HERE",
+		north = "rbxassetid://YOUR_NORTH_ASSET_HERE",
+		east  = "rbxassetid://YOUR_EAST_ASSET_HERE",
+		west  = "rbxassetid://YOUR_WEST_ASSET_HERE",
+	},
+	width        = 1,
+	height       = 1,
+	animated     = false,
+	collision    = false,
+	interactable = true,
+}
+
+-- ============================================================
+-- EXAMPLE: Directional animated sprite (walking NPC, enemy)
+-- ============================================================
+Sprites["npc_guard"] = {
+	name         = "Guard",
+	animated     = true,
+	fps          = 8,
+	directions   = {
+		south = {
+			"rbxassetid://YOUR_SOUTH_FRAME_1_HERE",
+			"rbxassetid://YOUR_SOUTH_FRAME_2_HERE",
+		},
+		north = {
+			"rbxassetid://YOUR_NORTH_FRAME_1_HERE",
+			"rbxassetid://YOUR_NORTH_FRAME_2_HERE",
+		},
+		east  = {
+			"rbxassetid://YOUR_EAST_FRAME_1_HERE",
+			"rbxassetid://YOUR_EAST_FRAME_2_HERE",
+		},
+		west  = {
+			"rbxassetid://YOUR_WEST_FRAME_1_HERE",
+			"rbxassetid://YOUR_WEST_FRAME_2_HERE",
+		},
+	},
+	width        = 1,
+	height       = 1,
+	collision    = false,
+	interactable = true,
+}
+
+-- ============================================================
+-- EXAMPLE: Sprite sheet (efficient for many frames/directions)
+-- ============================================================
+Sprites["npc_sheet"] = {
+	name      = "Sheet NPC",
+	sheet     = "rbxassetid://YOUR_SHEET_ASSET_HERE",
+	frameSize = Vector2.new(24, 32),
+	animated  = true,
+	fps       = 8,
+	directions = {
+		south = { Vector2.new(0,0),  Vector2.new(24,0),  Vector2.new(48,0)  },
+		north = { Vector2.new(0,32), Vector2.new(24,32), Vector2.new(48,32) },
+		east  = { Vector2.new(0,64), Vector2.new(24,64), Vector2.new(48,64) },
+		west  = { Vector2.new(0,96), Vector2.new(24,96), Vector2.new(48,96) },
+	},
+	width        = 1,
+	height       = 1,
+	collision    = false,
+	interactable = false,
+}
+
+-- ============================================================
+-- TEST: Single static sprite used to validate 2D + FP rendering
+-- ============================================================
+Sprites["test_object"] = {
+	name         = "Test Object",
+	asset        = "rbxassetid://114794457469422",
+	width        = 1,
+	height       = 1,
+	animated     = false,
+	collision    = false,
+	interactable = false,
+}
+
+return Sprites
