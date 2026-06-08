@@ -23,6 +23,11 @@ function InputHandler.new()
 	return setmetatable({}, InputHandler)
 end
 
+-- Optional MobileControls reference; its joystick vector is summed into the move vector.
+function InputHandler:SetMobileControls(mobileControls)
+	self._mobileControls = mobileControls
+end
+
 -- Returns a raw (possibly diagonal) direction vector with components in {-1, 0, 1}.
 -- Normalization of diagonals is the responsibility of PlayerController.
 -- In FP mode, X is strafe and -Y is forward (FPController interprets the same vector).
@@ -34,6 +39,11 @@ function InputHandler:GetMoveVector(): Vector2
 			x += vec.X
 			y += vec.Y
 		end
+	end
+	if self._mobileControls then
+		local mv = self._mobileControls:GetMoveVector()
+		x += mv.X
+		y += mv.Y
 	end
 	-- Clamp to [-1, 1] in case opposing keys are both held (W+S → sums to 0 naturally,
 	-- but extra keys added in the future could exceed 1 without this guard).

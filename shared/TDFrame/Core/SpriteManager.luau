@@ -208,13 +208,21 @@ function SpriteManager:GetNearbyInteractables(x, y, range)
 	return results
 end
 
--- Returns all sprite instances that block movement (collision = true).
+-- Returns all sprite collider boxes for the current room.
+-- Each entry resolves the optional spriteDef.collider table to a concrete AABB:
+--   hw, hh — collider half-extents (default 8, from width/height 16)
+--   ox, oy — center offset relative to inst.x/inst.y (default 0)
 -- Used by PlayerController and FPController for collision detection.
 function SpriteManager:GetColliders()
 	local results = {}
 	for _, inst in ipairs(self._instances) do
 		if inst.spriteDef.collision then
-			table.insert(results, inst)
+			local collider = inst.spriteDef.collider
+			local hw = ((collider and collider.width)  or 16) / 2
+			local hh = ((collider and collider.height) or 16) / 2
+			local ox = (collider and collider.offsetX) or 0
+			local oy = (collider and collider.offsetY) or 0
+			table.insert(results, { x = inst.x, y = inst.y, hw = hw, hh = hh, ox = ox, oy = oy })
 		end
 	end
 	return results

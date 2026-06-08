@@ -22,6 +22,9 @@
 --   width        (number)   sprite width in tile units
 --   height       (number)   sprite height in tile units
 --   collision    (boolean)  true = blocks player movement
+--   collider     (table)    optional AABB tuning for collision: { width, height, offsetX, offsetY }
+--                           all fields optional — width/height default to 16 px, offsetX/offsetY to 0
+--                           e.g. collider = { width = 12, height = 20, offsetX = 0, offsetY = 4 }
 --   interactable (boolean)  true = player can press Z to interact
 
 local Sprites = {}
@@ -36,6 +39,7 @@ Sprites["barrel"] = {
 	height       = 1,
 	animated     = false,
 	collision    = true,
+	collider     = { width = 12, height = 20, offsetX = 0, offsetY = 4 },
 	interactable = false,
 }
 
@@ -133,10 +137,11 @@ Sprites["npc_sheet"] = {
 Sprites["test_object"] = {
 	name         = "Test Object",
 	asset        = "rbxassetid://114794457469422",
-	width        = 1,
-	height       = 1,
+	width        = 1.5,
+	height       = 1.5,
 	animated     = false,
-	collision    = false,
+	collision    = true,
+	collider     = { width = 50, height = 50, offsetX = 0, offsetY = 0 },
 	interactable = false,
 }
 

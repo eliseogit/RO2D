@@ -11,7 +11,7 @@ local GetWallAppearance = require(script.Parent.GetWallAppearance)
 local TilemapRenderer = {}
 TilemapRenderer.__index = TilemapRenderer
 
-function TilemapRenderer.new(canvas: Frame, roomData, tileTypes)
+function TilemapRenderer.new(canvas: Frame, roomData, tileTypes, zoom: number?)
 	local self = setmetatable({}, TilemapRenderer)
 
 	local container = Instance.new("Frame")
@@ -32,9 +32,10 @@ function TilemapRenderer.new(canvas: Frame, roomData, tileTypes)
 
 	-- displayScale enlarges tiles visually without affecting collision or camera logic,
 	-- which both use the raw tileSize. Falls back to 1 for rooms that omit the field.
+	-- zoom mirrors the camera's room zoom so texture tiling stays aligned at any zoom level.
 	local displayScale   = roomData.displayScale or 1
 	local tileSize       = roomData.tileSize
-	local visualTileSize = tileSize * displayScale
+	local visualTileSize = tileSize * displayScale * (zoom or 1)
 
 	local floor = Instance.new("ImageLabel")
 	floor.Name                   = "Floor"

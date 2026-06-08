@@ -12,6 +12,24 @@ ObjectRenderer.__index = ObjectRenderer
 -- Base ZIndex for sprites. Player is at ZIndex 10; sprites sort around it via Y offset.
 local BASE_ZINDEX = 5
 
+-- Hitbox overlay constants. ZIndex is well above the max sprite ZIndex
+-- (BASE_ZINDEX + worldY/tileSize) and still below the pause/title overlays (>=85).
+local HITBOX_ZINDEX         = 80
+local HITBOX_BORDER_COLOR   = Color3.fromRGB(255, 0, 0)
+local PLAYER_COLLIDER_COLOR = Color3.fromRGB(0,   255, 0)
+local HITBOX_BORDER_PX      = 2
+
+-- Resolves the optional spriteDef.collider table the same way SpriteManager does,
+-- so the overlay always matches the AABB the controllers collide against.
+local function resolveCollider(def)
+	local c  = def.collider
+	local hw = ((c and c.width)  or 16) / 2
+	local hh = ((c and c.height) or 16) / 2
+	local ox = (c and c.offsetX) or 0
+	local oy = (c and c.offsetY) or 0
+	return hw, hh, ox, oy
+end
+
 -- Converts a world Y position to a ZIndex offset for Y-sorting.
 -- Higher Y (lower on screen) = higher ZIndex = renders in front.
 local function yToZIndex(worldY, tileSize)
@@ -20,12 +38,16 @@ end
 
 function ObjectRenderer.new(worldContainer, roomData, spriteStates)
 	local self = setmetatable({}, ObjectRenderer)
-	self._container    = worldContainer
-	self._labels       = {}  -- map of spriteState.id -> ImageLabel
-	self._roomW        = 0
-	self._roomH        = 0
-	self._tileSize     = 16
-	self._displayScale = 1
+	self._container      = worldContainer
+	self._labels         = {}    -- map of spriteState.id -> ImageLabel
+	self._hitboxes       = {}    -- map of spriteState.id -> Frame (debug overlay)
+	self._playerHitbox   = nil   -- single Frame for the player AABB, lazily created
+	self._hitboxVisible  = false -- toggled by GameManager via SetHitboxVisible
+	self._hiddenForFP    = false -- set by Hide/Show so hitboxes track world visibility
+	self._roomW          = 0
+	self._roomH          = 0
+	self._tileSize       = 16
+	self._displayScale   = 1
 	self:LoadRoom(roomData, spriteStates)
 	return self
 end
@@ -37,6 +59,13 @@ function ObjectRenderer:LoadRoom(roomData, spriteStates)
 		label:Destroy()
 	end
 	self._labels = {}
+
+	-- Hitbox frames are tied to sprite ids, which are reassigned per room.
+	-- Destroy them too — Update() will rebuild on the next frame from the new collider set.
+	for _, frame in pairs(self._hitboxes) do
+		frame:Destroy()
+	end
+	self._hitboxes = {}
 
 	-- Store room dimensions for world-to-scale conversion.
 	self._tileSize     = roomData.tileSize or 16
@@ -90,8 +119,10 @@ function ObjectRenderer:_applyAsset(label, assetData, def)
 end
 
 -- Called every Heartbeat from GameManager with fresh sprite states from SpriteManager.
--- Mutates existing labels — no allocation in this path.
-function ObjectRenderer:Update(spriteStates)
+-- Mutates existing labels — no allocation in this path (hitbox creation only fires when
+-- the collider set actually changes, e.g. after LoadRoom).
+-- The player position arguments are optional and only used by the debug overlay.
+function ObjectRenderer:Update(spriteStates, playerX, playerY)
 	for _, state in ipairs(spriteStates) do
 		local label = self._labels[state.id]
 		if not label then continue end
@@ -108,12 +139,131 @@ function ObjectRenderer:Update(spriteStates)
 		-- Update visual asset (frame/direction may have changed).
 		self:_applyAsset(label, state.asset, state.spriteDef)
 	end
+
+	self:_updateHitboxes(spriteStates)
+	if playerX then
+		self:_updatePlayerHitbox(playerX, playerY)
+	end
+end
+
+-- Maintains one outlined Frame per collision sprite, keyed by sprite id.
+-- Creates a frame the first time a new collider id appears and destroys it once the
+-- id is no longer present — so allocation only happens when the collider set changes.
+-- Position and size refresh every frame because sprite positions may drift over time.
+function ObjectRenderer:_updateHitboxes(spriteStates)
+	local effectiveVisible = self._hitboxVisible and not self._hiddenForFP
+
+	-- Track which sprite ids should currently own a hitbox so stale frames can be culled.
+	local present = {}
+
+	for _, state in ipairs(spriteStates) do
+		local def = state.spriteDef
+		if not def.collision then continue end
+
+		present[state.id] = true
+		local hw, hh, ox, oy = resolveCollider(def)
+
+		local frame = self._hitboxes[state.id]
+		if not frame then
+			frame = Instance.new("Frame")
+			frame.Name                   = "Hitbox_" .. state.id
+			frame.BackgroundTransparency = 1                       -- no fill, outline only
+			frame.ZIndex                 = HITBOX_ZINDEX
+			frame.Visible                = effectiveVisible
+			frame.Parent                 = self._container
+
+			-- UIStroke renders independently of BackgroundTransparency, unlike the
+			-- legacy BorderSizePixel which fails to draw on a fully transparent Frame.
+			local stroke = Instance.new("UIStroke")
+			stroke.Thickness       = HITBOX_BORDER_PX
+			stroke.Color           = HITBOX_BORDER_COLOR
+			stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+			stroke.Parent          = frame
+
+			self._hitboxes[state.id]     = frame
+		end
+
+		frame.Size = UDim2.fromScale(
+			(2 * hw) / self._roomW,
+			(2 * hh) / self._roomH
+		)
+		frame.Position = UDim2.fromScale(
+			(state.x + ox - hw) / self._roomW,
+			(state.y + oy - hh) / self._roomH
+		)
+		frame.Visible = effectiveVisible
+	end
+
+	-- Cull hitboxes for sprite ids no longer in the collider set.
+	for id, frame in pairs(self._hitboxes) do
+		if not present[id] then
+			frame:Destroy()
+			self._hitboxes[id] = nil
+		end
+	end
+end
+
+-- Maintains a single green-outlined Frame at the player's AABB. The 14 px half-size
+-- (full 28 px box) mirrors SPRITE_HALF in PlayerController so the overlay matches the
+-- collision footprint exactly.
+function ObjectRenderer:_updatePlayerHitbox(playerX, playerY)
+	local SPRITE_HALF = 14
+
+	local frame = self._playerHitbox
+	if not frame then
+		frame = Instance.new("Frame")
+		frame.Name                   = "PlayerHitbox"
+		frame.BackgroundTransparency = 1
+		frame.ZIndex                 = HITBOX_ZINDEX
+		frame.Visible                = self._hitboxVisible
+		frame.Parent                 = self._container
+
+		local stroke = Instance.new("UIStroke")
+		stroke.Thickness       = HITBOX_BORDER_PX
+		stroke.Color           = PLAYER_COLLIDER_COLOR
+		stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		stroke.Parent          = frame
+
+		self._playerHitbox = frame
+	end
+
+	frame.Size = UDim2.fromScale(
+		(2 * SPRITE_HALF) / self._roomW,
+		(2 * SPRITE_HALF) / self._roomH
+	)
+	frame.Position = UDim2.fromScale(
+		(playerX - SPRITE_HALF) / self._roomW,
+		(playerY - SPRITE_HALF) / self._roomH
+	)
+	frame.Visible = self._hitboxVisible
+end
+
+-- Toggle for the debug hitbox overlay. Frames are kept alive so toggling is allocation-free.
+function ObjectRenderer:SetHitboxVisible(visible: boolean)
+	self._hitboxVisible = visible
+	local effectiveVisible = visible and not self._hiddenForFP
+	for _, frame in pairs(self._hitboxes) do
+		frame.Visible = effectiveVisible
+	end
+	if self._playerHitbox then
+		self._playerHitbox.Visible = visible
+	end
+end
+
+function ObjectRenderer:IsHitboxVisible(): boolean
+	return self._hitboxVisible
 end
 
 -- Hides all sprite labels — called when entering FP mode.
+-- Hitbox overlay is a 2D-only debug aid, so it follows world visibility while
+-- preserving the user's toggle for when 2D mode is restored.
 function ObjectRenderer:Hide()
 	for _, label in pairs(self._labels) do
 		label.Visible = false
+	end
+	self._hiddenForFP = true
+	for _, frame in pairs(self._hitboxes) do
+		frame.Visible = false
 	end
 end
 
@@ -122,6 +272,10 @@ function ObjectRenderer:Show()
 	for _, label in pairs(self._labels) do
 		label.Visible = true
 	end
+	self._hiddenForFP = false
+	for _, frame in pairs(self._hitboxes) do
+		frame.Visible = self._hitboxVisible
+	end
 end
 
 -- Destroys all labels — call when tearing down the renderer entirely.
@@ -129,7 +283,15 @@ function ObjectRenderer:Destroy()
 	for _, label in pairs(self._labels) do
 		label:Destroy()
 	end
-	self._labels    = {}
+	self._labels = {}
+	for _, frame in pairs(self._hitboxes) do
+		frame:Destroy()
+	end
+	self._hitboxes = {}
+	if self._playerHitbox then
+		self._playerHitbox:Destroy()
+		self._playerHitbox = nil
+	end
 	self._container = nil
 end
 

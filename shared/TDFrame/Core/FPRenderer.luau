@@ -166,10 +166,11 @@ function FPRenderer:RenderWalls(slices, pitchOffset)
 
 	local appearanceCache = {}
 
-	local po        = math.clamp(pitchOffset or 0, -CANVAS_H * 0.4, CANVAS_H * 0.4)
-	local horizonY  = math.clamp(0.5 - po / CANVAS_H, 0.05, 0.95)
-	-- horizonPx in wall buffer pixel space.
-	local horizonPx = horizonY * wallH
+	-- po is trusted: FPController clamps _pitchAngle so |pitchOffset| <= CANVAS_H * 0.75.
+	-- horizonPx matches the RenderSurfaces formula: scale pitch from canvas pixels
+	-- into wall-buffer pixels and offset from the buffer's vertical centre.
+	local po        = pitchOffset or 0
+	local horizonPx = wallH / 2 - po * (wallH / CANVAS_H)
 
 	for col = 1, wallW do
 		local slice = slices[col]
@@ -546,9 +547,10 @@ function FPRenderer:RenderSprites(spriteStates, px, py, angle, fov, pitchOffset)
 	local outBuf      = self._wallBuffer
 	local depthBuffer = self._depthBuffer
 
-	local po        = math.clamp(pitchOffset or 0, -CANVAS_H * 0.4, CANVAS_H * 0.4)
-	local horizonY  = math.clamp(0.5 - po / CANVAS_H, 0.05, 0.95)
-	local horizonPx = horizonY * wallH
+	-- po is trusted: FPController owns the pitch limit. horizonPx mirrors the
+	-- RenderSurfaces formula so sprites and floor/ceiling share the same horizon.
+	local po        = pitchOffset or 0
+	local horizonPx = wallH / 2 - po * (wallH / CANVAS_H)
 
 	-- Camera basis vectors for sprite projection.
 	local dirX       = math.cos(angle)

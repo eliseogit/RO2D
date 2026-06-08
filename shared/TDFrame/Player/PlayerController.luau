@@ -4,8 +4,9 @@
 -- grid snapping ensures the player always lands on tile-aligned positions;
 -- four-corner checking catches cases where the sprite center is in a floor tile
 -- but a corner overlaps a wall.
-local GRID_SIZE   = 4   -- snap granularity matches tile size so player aligns to tile grid
-local MOVE_SPEED  = 120  -- pixels per second
+local GRID_SIZE      = 2   -- snap granularity matches tile size so player aligns to tile grid
+local MOVE_SPEED     = 120 -- pixels per second
+local SPRITE_HALF    = 14  -- player half-size for sprite AABB overlap; pairs with per-collider hw/hh
 
 local PlayerController = {}
 PlayerController.__index = PlayerController
@@ -20,11 +21,28 @@ local function directionFromVector(v: Vector2): string
 	end
 end
 
-function PlayerController.new(entity, roomManager)
+-- AABB overlap test between the player box (half-size SPRITE_HALF) at (x, y) and
+-- every sprite collider. Each collider carries its own half-extents (c.hw, c.hh)
+-- and a center offset (c.ox, c.oy) resolved by SpriteManager from the sprite's
+-- optional collider table.
+local function isClearOfColliders(spriteManager, x: number, y: number): boolean
+	if not spriteManager then return true end
+	for _, c in ipairs(spriteManager:GetColliders()) do
+		local cx = c.x + c.ox
+		local cy = c.y + c.oy
+		if math.abs(x - cx) < (SPRITE_HALF + c.hw) and math.abs(y - cy) < (SPRITE_HALF + c.hh) then
+			return false
+		end
+	end
+	return true
+end
+
+function PlayerController.new(entity, roomManager, spriteManager)
 	local self = setmetatable({}, PlayerController)
-	self._entity      = entity
-	self._roomManager = roomManager
-	self._lastFacing  = "down"
+	self._entity        = entity
+	self._roomManager   = roomManager
+	self._spriteManager = spriteManager
+	self._lastFacing    = "down"
 	local x, y = entity:GetPosition()
 	-- _accumX/_accumY: sub-pixel accumulator. Fractional pixel movement accumulates here
 	-- each frame before being rounded to the nearest grid boundary.
@@ -93,14 +111,15 @@ function PlayerController:Step(dt: number, moveVector: Vector2)
 	-- Tile collision: check all four corners of the bounding box.
 	-- Center-only checking misses corners: the center can sit in a floor tile
 	-- while a corner already overlaps a wall tile.
-	-- SPRITE_HALF=15 (not 16) leaves a 1px gap so standing flush against a wall
+	-- SPRITE_HALF=14 (not 16) leaves a 2px gap so standing flush against a wall
 	-- doesn't inadvertently sample the wall tile due to rounding.
-	local SPRITE_HALF = 15
+	local SPRITE_HALF    = 14
 	local walkable =
-		self._roomManager:IsWalkable(clampedX - SPRITE_HALF, clampedY - SPRITE_HALF) and
-		self._roomManager:IsWalkable(clampedX + SPRITE_HALF, clampedY - SPRITE_HALF) and
-		self._roomManager:IsWalkable(clampedX - SPRITE_HALF, clampedY + SPRITE_HALF) and
-		self._roomManager:IsWalkable(clampedX + SPRITE_HALF, clampedY + SPRITE_HALF)
+		self._roomManager:IsWalkable(clampedX - SPRITE_HALF,        clampedY - SPRITE_HALF) and
+		self._roomManager:IsWalkable(clampedX + SPRITE_HALF - 0.01, clampedY - SPRITE_HALF) and
+		self._roomManager:IsWalkable(clampedX - SPRITE_HALF,        clampedY + SPRITE_HALF - 0.01) and
+		self._roomManager:IsWalkable(clampedX + SPRITE_HALF - 0.01, clampedY + SPRITE_HALF - 0.01) and
+		isClearOfColliders(self._spriteManager, clampedX, clampedY)
 
 	if not walkable then
 		self._accumX = self._snappedX
@@ -110,6 +129,32 @@ function PlayerController:Step(dt: number, moveVector: Vector2)
 		self._snappedY = clampedY
 		self._entity:SetPosition(clampedX, clampedY)
 	end
+end
+
+function PlayerController:SetSpriteManager(spriteManager)
+	self._spriteManager = spriteManager
+end
+
+-- Returns a sprite-collider-free position near (x, y), or (x, y) unchanged.
+-- Used after exiting FP mode: the FP capsule (radius 14) and 2-D box (half 14) match,
+-- but float drift or geometry edge cases can still leave the 2-D player flush against
+-- a collider. Expanding ring search nudges the player out by GRID_SIZE steps along
+-- each cardinal axis. Tile walkability is intentionally not re-checked here — the
+-- FP position was already validated against tiles, and pushing at most MAX_PUSH
+-- pixels stays well inside the room bounds the FP controller respected.
+function PlayerController:FindSafePosition(x: number, y: number): (number, number)
+	local sm = self._spriteManager
+	if isClearOfColliders(sm, x, y) then
+		return x, y
+	end
+	local MAX_PUSH = 32
+	for d = GRID_SIZE, MAX_PUSH, GRID_SIZE do
+		if isClearOfColliders(sm, x + d, y) then return x + d, y end
+		if isClearOfColliders(sm, x - d, y) then return x - d, y end
+		if isClearOfColliders(sm, x, y + d) then return x, y + d end
+		if isClearOfColliders(sm, x, y - d) then return x, y - d end
+	end
+	return x, y
 end
 
 function PlayerController:Teleport(x: number, y: number)

@@ -53,7 +53,7 @@ return {
 	spawnY   = 272,
 	tiles    = buildTiles(),
 	displayScale = 1,
-	defaultZoom  = 1,
+	defaultZoom  = 3,
 	textureSet   = "default",
 	ceiling = {
 		textures    = { face = "rbxassetid://92767799073559" },

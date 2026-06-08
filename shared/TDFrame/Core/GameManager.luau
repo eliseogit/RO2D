@@ -27,6 +27,17 @@ local TileTypes          = require(TDFrame.Config.TileTypes)
 local Sprites            = require(TDFrame.Config.Sprites)
 local SpriteManager      = require(TDFrame.Core.SpriteManager)
 local ObjectRenderer     = require(TDFrame.Core.ObjectRenderer)
+local DebugMinimap       = require(TDFrame.Core.DebugMinimap)
+local MobileControls     = require(TDFrame.Core.MobileControls)
+
+-- Cardinal facing → radian angle, matching FPController FACING_ANGLES.
+-- Used by the playing onUpdate to feed the minimap a uniform angle representation.
+local FACING_RAD = {
+	right = 0,
+	down  = math.pi / 2,
+	left  = math.pi,
+	up    = 3 * math.pi / 2,
+}
 
 local GameManager = {}
 
@@ -48,20 +59,23 @@ function GameManager.Init()
 	local roomManager     = RoomManager.new()
 	roomManager:SetTileTypes(TileTypes)  -- enables walkable lookup via TileTypes flag
 	roomManager:LoadRoom(Room01)
-	local tilemapRenderer = TilemapRenderer.new(worldContainer, Room01, TileTypes)
+	local tilemapRenderer = TilemapRenderer.new(worldContainer, Room01, TileTypes, Room01.defaultZoom or 1)
 
 	-- 3b. Sprites: SpriteManager owns instance state; ObjectRenderer draws them in 2D topdown.
 	local spriteManager  = SpriteManager.new(Sprites)
 	spriteManager:LoadRoom(Room01)
 	local spriteStates   = spriteManager:GetSpriteStates()
 	local objectRenderer = ObjectRenderer.new(worldContainer, Room01, spriteStates)
+	local debugMinimap   = DebugMinimap.new(canvas, Room01, TileTypes)
 
 	-- 4. Player
 	local entity = PlayerEntity.new(worldContainer, Room01.spawnX, Room01.spawnY, Room01)
 
 	-- 5. Controllers
 	local inputHandler     = InputHandler.new()
-	local playerController = PlayerController.new(entity, roomManager)
+	local mobileControls   = MobileControls.new(canvas)
+	inputHandler:SetMobileControls(mobileControls)
+	local playerController = PlayerController.new(entity, roomManager, spriteManager)
 	local dialogueBox      = DialogueBox.new(canvas)
 	local camera           = CameraController.new(worldContainer, Room01)
 	camera:Follow(entity)
@@ -165,6 +179,7 @@ function GameManager.Init()
 	local interactionHandler
 	local stateMachine
 	local fpRenderer
+	local fpController
 	local prevState = "playing"
 
 	local function swapRoom(exit)
@@ -182,11 +197,14 @@ function GameManager.Init()
 			tilemapRenderer:Destroy()  -- remove old wall frames from the hierarchy
 			roomManager:LoadRoom(newRoom)
 			-- tilemapRenderer is an upvalue; reassigning it here replaces the old reference.
-			tilemapRenderer = TilemapRenderer.new(worldContainer, newRoom, TileTypes)
+			tilemapRenderer = TilemapRenderer.new(worldContainer, newRoom, TileTypes, newRoom.defaultZoom or 1)
 			fpRenderer:SetRoomData(newRoom)
 			spriteManager:LoadRoom(newRoom)
+			playerController:SetSpriteManager(spriteManager)
+			fpController:SetSpriteManager(spriteManager)
 			local newSpriteStates = spriteManager:GetSpriteStates()
 			objectRenderer:LoadRoom(newRoom, newSpriteStates)
+			debugMinimap:LoadRoom(newRoom, TileTypes)
 			local newCeilingData  = newRoom.ceiling
 			local newCeilingTexId = newCeilingData and newCeilingData.textures and newCeilingData.textures.face
 			task.spawn(function()
@@ -259,7 +277,7 @@ function GameManager.Init()
 		end)
 	end
 
-	local fpController = FPController.new(entity, roomManager)
+	fpController = FPController.new(entity, roomManager, spriteManager)
 
 	local ceilingData  = Room01.ceiling
 	local ceilingTexId = ceilingData and ceilingData.textures and ceilingData.textures.face
@@ -284,6 +302,19 @@ function GameManager.Init()
 	stateMachine:Register("playing", {
 		onUpdate = function(dt)
 			if transitioning then return end
+			-- Mobile button polls: same actions as keyboard Z (interact), G (view), Q (pause).
+			if mobileControls:GetButtonPressed("Z") then
+				interactionHandler:_onPressed()
+			end
+			if mobileControls:GetButtonPressed("G") then
+				stateMachine:Enter("firstPerson")
+				return
+			end
+			if mobileControls:GetButtonPressed("P") then
+				prevState = "playing"
+				stateMachine:Enter("paused")
+				return
+			end
 			if not dialogueBox:IsActive() then
 				local moveVector = inputHandler:GetMoveVector()
 				playerController:Step(dt, moveVector)
@@ -297,7 +328,12 @@ function GameManager.Init()
 			-- Sprite system: advance animation/direction state, then push to 2D renderer.
 			local px2d, py2d = entity:GetPosition()
 			spriteManager:Update(dt, px2d, py2d)
-			objectRenderer:Update(spriteManager:GetSpriteStates())
+			objectRenderer:Update(spriteManager:GetSpriteStates(), px2d, py2d)
+			debugMinimap:Update(
+				px2d, py2d,
+				FACING_RAD[playerController:GetFacing()] or 0,
+				spriteManager:GetSpriteStates()
+			)
 			local nearby = interactionHandler:GetNearbyInteractable()
 			if nearby then
 				local px, py     = entity:GetPosition()
@@ -325,6 +361,12 @@ function GameManager.Init()
 		onExit = function()
 			pauseFrame.Visible = false
 		end,
+		onUpdate = function()
+			-- Mobile P button mirrors the keyboard Q resume behaviour while paused.
+			if mobileControls:GetButtonPressed("P") then
+				stateMachine:Enter(prevState)
+			end
+		end,
 	})
 
 	stateMachine:Register("firstPerson", {
@@ -349,7 +391,10 @@ function GameManager.Init()
 			local fx, fy = fpController:GetPosition()
 			-- Write the FP position back to the 2-D controller so the player
 			-- reappears at the correct location when returning to 2-D view.
-			playerController:Teleport(fx, fy)
+			-- FindSafePosition nudges out of any collider the FP capsule grazed
+			-- but the 2-D box would otherwise be stuck inside.
+			local sx, sy = playerController:FindSafePosition(fx, fy)
+			playerController:Teleport(sx, sy)
 			interactionHandler:SetFacingProvider(nil)  -- revert to PlayerController facing
 			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
 			fpRenderer:Hide()
@@ -358,6 +403,19 @@ function GameManager.Init()
 		end,
 		onUpdate = function(dt)
 			if transitioning then return end
+			-- Mobile button polls in FP mode: Z (interact), G (back to 2-D), P (pause).
+			if mobileControls:GetButtonPressed("Z") then
+				interactionHandler:_onPressed()
+			end
+			if mobileControls:GetButtonPressed("G") then
+				stateMachine:Enter("playing")
+				return
+			end
+			if mobileControls:GetButtonPressed("P") then
+				prevState = "firstPerson"
+				stateMachine:Enter("paused")
+				return
+			end
 			if not dialogueBox:IsActive() then
 				fpController:Step(dt, inputHandler)
 			end
@@ -373,6 +431,7 @@ function GameManager.Init()
 				spriteManager:GetSpriteStates(),
 				px, py, fpController:GetAngle(), FP_FOV, fpController:GetPitchOffset()
 			)
+			debugMinimap:Update(px, py, fpController:GetAngle(), spriteManager:GetSpriteStates())
 		end,
 	})
 
@@ -402,6 +461,17 @@ function GameManager.Init()
 				stateMachine:Enter("firstPerson")
 			elseif cur == "firstPerson" then
 				stateMachine:Enter("playing")
+			end
+		elseif input.KeyCode == Enum.KeyCode.T then
+			-- T toggles the debug minimap; works in both 2-D and FP modes.
+			if cur == "playing" or cur == "firstPerson" then
+				debugMinimap:SetVisible(not debugMinimap:IsVisible())
+			end
+		elseif input.KeyCode == Enum.KeyCode.B then
+			-- B toggles the 2-D sprite hitbox overlay. Hitboxes are a world-space
+			-- debug aid, so they are only meaningful in the top-down view.
+			if cur == "playing" then
+				objectRenderer:SetHitboxVisible(not objectRenderer:IsHitboxVisible())
 			end
 		end
 	end)

@@ -12,9 +12,14 @@ FPController.__index = FPController
 local MOVE_SPEED        = 100    -- px/sec; slightly slower than 2-D (120) for better FP feel
 local MOUSE_SENSITIVITY = 0.003  -- radians per pixel of horizontal mouse delta
 local PITCH_SENSITIVITY = 0.003  -- radians per pixel of vertical mouse delta
-local MAX_PITCH         = math.pi / 3  -- + or -, 60 deg; beyond this strips collapse and view inverts
-local CANVAS_H          = 540    -- used only in GetPitchOffset to compute horizon shift in pixels
+local CANVAS_H          = 540    -- used in GetPitchOffset to compute horizon shift in pixels
+-- Pitch limit is expressed in canvas pixels (the unit the renderer consumes) and
+-- converted to radians for the clamp on _pitchAngle. FPController is the single
+-- source of truth for pitch limits; FPRenderer trusts whatever offset it receives.
+local MAX_PITCH_OFFSET  = CANVAS_H * 0.75
+local MAX_PITCH         = math.atan(MAX_PITCH_OFFSET / (CANVAS_H / 2))
 local RADIUS            = 14     -- collision half-size; close to PlayerController SPRITE_HALF=15
+                                 -- also used as the player half-size on both axes in the sprite AABB
 
 -- Maps cardinal direction strings to radian angles matching the screen-space convention:
 -- angle=0 faces +X (right), angle=pi/2 faces +Y (down, because Y increases downward).
@@ -25,15 +30,20 @@ local FACING_ANGLES = {
 	up    = 3 * math.pi / 2,
 }
 
-function FPController.new(entity, roomManager)
+function FPController.new(entity, roomManager, spriteManager)
 	return setmetatable({
-		_entity     = entity,
-		_room       = roomManager,
-		_x          = 0,          -- current pixel position in room space
-		_y          = 0,
-		_angle      = 0,          -- yaw in radians (horizontal look, wraps freely)
-		_pitchAngle = 0,          -- pitch in radians, clamped to ±MAX_PITCH
+		_entity        = entity,
+		_room          = roomManager,
+		_spriteManager = spriteManager,
+		_x             = 0,          -- current pixel position in room space
+		_y             = 0,
+		_angle         = 0,          -- yaw in radians (horizontal look, wraps freely)
+		_pitchAngle    = 0,          -- pitch in radians, clamped to ±MAX_PITCH
 	}, FPController)
+end
+
+function FPController:SetSpriteManager(spriteManager)
+	self._spriteManager = spriteManager
 end
 
 function FPController:SetPosition(x, y) self._x = x ; self._y = y end
@@ -73,9 +83,32 @@ local function clear(room, cx, cy, r)
 		and room:IsWalkable(cx + r, cy + r)
 end
 
+-- Returns true when the RADIUS-half player box at (cx, cy) overlaps no collider AABB.
+-- Each collider carries its own half-extents (c.hw, c.hh) and center offset (c.ox, c.oy),
+-- matching the 2-D PlayerController check so transitions between modes stay consistent.
+local function noSprite(colliders, cx, cy)
+	if not colliders then return true end
+	for _, c in ipairs(colliders) do
+		local x = c.x + c.ox
+		local y = c.y + c.oy
+		if math.abs(cx - x) < (RADIUS + c.hw) and math.abs(cy - y) < (RADIUS + c.hh) then
+			return false
+		end
+	end
+	return true
+end
+
 function FPController:Step(dt, inputHandler)
 	-- GetMouseDelta() returns pixels moved since last frame; only meaningful while mouse is locked.
 	local delta = UserInputService:GetMouseDelta()
+	-- Mobile look-swipe delta accumulates in MobileControls between frames; consume it
+	-- here and apply with the same sensitivity constants as mouse input so a 1-pixel
+	-- swipe and a 1-pixel mouse move produce identical yaw/pitch deltas.
+	local mobile = inputHandler._mobileControls
+	if mobile then
+		local md = mobile:ConsumeLookDelta()
+		delta = Vector2.new(delta.X + md.X, delta.Y + md.Y)
+	end
 	-- Horizontal delta rotates yaw freely (no clamping; the angle wraps naturally).
 	self._angle += delta.X * MOUSE_SENSITIVITY
 	-- Vertical delta tilts pitch; clamped so the view can't flip past straight up/down.
@@ -99,14 +132,16 @@ function FPController:Step(dt, inputHandler)
 	local dy = forwardY + strafeY
 	local nx, ny = self._x + dx, self._y + dy
 	local r = RADIUS
+	local colliders = self._spriteManager and self._spriteManager:GetColliders()
 
 	-- Slide collision: try the full move first, then X-only, then Y-only.
 	-- This lets the player slide along walls without getting completely stuck.
-	if clear(self._room, nx, ny, r) then
+	-- Sprite check is applied to each candidate position so blocked axes still slide.
+	if clear(self._room, nx, ny, r) and noSprite(colliders, nx, ny) then
 		self._x, self._y = nx, ny
-	elseif clear(self._room, nx, self._y, r) then
+	elseif clear(self._room, nx, self._y, r) and noSprite(colliders, nx, self._y) then
 		self._x = nx   -- can slide along Y axis
-	elseif clear(self._room, self._x, ny, r) then
+	elseif clear(self._room, self._x, ny, r) and noSprite(colliders, self._x, ny) then
 		self._y = ny   -- can slide along X axis
 	end
 
@@ -115,8 +150,9 @@ function FPController:Step(dt, inputHandler)
 end
 
 -- Returns the horizon shift in pixels produced by the current pitch angle.
--- tan(pitchAngle) * (CANVAS_H/2) projects the pitch angle onto the canvas:
--- at MAX_PITCH=pi/3, tan(pi/3)≈1.73, giving a max offset of ~468px (clamped by FPRenderer, fuck).
+-- tan(pitchAngle) * (CANVAS_H/2) projects the pitch angle onto the canvas.
+-- The clamp on _pitchAngle ensures |offset| <= MAX_PITCH_OFFSET, so the renderer
+-- can use this value directly without re-clamping.
 function FPController:GetPitchOffset()
 	return math.tan(self._pitchAngle) * (CANVAS_H / 2)
 end
