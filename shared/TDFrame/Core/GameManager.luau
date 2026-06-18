@@ -200,6 +200,7 @@ function GameManager.Init()
 			tilemapRenderer = TilemapRenderer.new(worldContainer, newRoom, TileTypes, newRoom.defaultZoom or 1)
 			fpRenderer:SetRoomData(newRoom)
 			spriteManager:LoadRoom(newRoom)
+			interactionHandler:SetSpriteManager(spriteManager)
 			playerController:SetSpriteManager(spriteManager)
 			fpController:SetSpriteManager(spriteManager)
 			local newSpriteStates = spriteManager:GetSpriteStates()
@@ -226,6 +227,7 @@ function GameManager.Init()
 	end
 
 	interactionHandler = InteractionHandler.new(entity, playerController, Room01, dialogueBox, swapRoom)
+	interactionHandler:SetSpriteManager(spriteManager)
 
 	-- 12. FP systems
 	local FP_FOV   = math.rad(66) -- 66° field of view; approximates Wolfenstein and feels natural

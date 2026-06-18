@@ -134,7 +134,10 @@ function SpriteManager:LoadRoom(roomData)
 			type         = obj.type,
 			x            = obj.x,
 			y            = obj.y,
-			dialogue     = obj.dialogue,     -- nil if not interactable
+			-- Per-room override wins; otherwise fall back to the sprite definition.
+			-- nil for both fields when neither level supplies a value.
+			dialogue     = obj.dialogue   or spriteDef.dialogue,
+			onInteract   = obj.onInteract or spriteDef.onInteract,
 			spriteDef    = spriteDef,
 			animTimer    = 0,
 			frameIndex   = 1,
@@ -193,7 +196,9 @@ function SpriteManager:GetSpriteStates()
 end
 
 -- Returns all interactable sprite instances within range of a world position.
--- Used by InteractionHandler to find nearby sprites.
+-- Used by InteractionHandler to find nearby sprites. Each returned entry exposes
+-- both `dialogue` and `onInteract` (resolved in LoadRoom against per-room overrides
+-- and the sprite definition); either or both may be nil.
 function SpriteManager:GetNearbyInteractables(x, y, range)
 	local results = {}
 	for _, inst in ipairs(self._instances) do

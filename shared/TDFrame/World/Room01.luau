@@ -1,4 +1,4 @@
--- Room01: the starting room. 120 cols × 34 rows = 1920×544 px total.
+-- Room01 the starting room. 120 cols × 34 rows = 1920×544 px total.
 -- The room is wider than the 960px canvas so the camera must scroll horizontally.
 -- Interior geometry is defined procedurally via isObstacle() to keep tile data compact.
 local COLS     = 120
@@ -53,7 +53,7 @@ return {
 	spawnY   = 272,
 	tiles    = buildTiles(),
 	displayScale = 1,
-	defaultZoom  = 3,
+	defaultZoom  = 2,
 	textureSet   = "default",
 	ceiling = {
 		textures    = { face = "rbxassetid://92767799073559" },
@@ -61,8 +61,8 @@ return {
 	},
 	tileMeta = {},
 	interactables = {
-		{ x = 480, y = 8,   dialogue = { "...", "You sense something cold beyond these walls." } },
-		{ x = 8,   y = 272, dialogue = { "The wall is damp.", "Something has been scratched into it.", "\"DON'T LOOK BACK\"" } },
+		{ x = 480, y = 8,   dialogue = { "...", "..." } },
+		{ x = 8,   y = 272, dialogue = { "TEST1", "TEST2", "\"TEST3\"" } },
 	},
 	exits = {
 		{ x = 1902, y = 272, targetRoom = script.Parent.Room02, spawnX = 32, spawnY = 272 },

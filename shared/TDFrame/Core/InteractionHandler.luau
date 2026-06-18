@@ -45,6 +45,13 @@ function InteractionHandler:SetFacingProvider(controller)
 	self._facingProvider = controller
 end
 
+-- SetSpriteManager registers the sprite manager whose interactable instances should
+-- be considered alongside tile interactables and exits. Re-call after a room swap
+-- so the handler keeps pointing at the live SpriteManager for the new room.
+function InteractionHandler:SetSpriteManager(spriteManager)
+	self._spriteManager = spriteManager
+end
+
 function InteractionHandler:GetNearbyInteractable()
 	if self._dialogueBox:IsActive() then return nil end
 	local x, y     = self._entity:GetPosition()
@@ -58,6 +65,14 @@ function InteractionHandler:GetNearbyInteractable()
 	for _, obj in self._interactables do
 		if math.abs(obj.x - checkX) < TILE_SIZE and math.abs(obj.y - checkY) < TILE_SIZE then
 			return obj
+		end
+	end
+	-- Sprite interactables: omnidirectional radius around the player, not tile-ahead,
+	-- so the prompt indicator surfaces from any approach angle.
+	if self._spriteManager then
+		local nearbySprites = self._spriteManager:GetNearbyInteractables(x, y, 24)
+		if #nearbySprites > 0 then
+			return nearbySprites[1]
 		end
 	end
 	for _, exit in self._exits do
@@ -87,6 +102,19 @@ function InteractionHandler:_onPressed()
 	for _, obj in self._interactables do
 		if math.abs(obj.x - checkX) < TILE_SIZE and math.abs(obj.y - checkY) < TILE_SIZE then
 			self._dialogueBox:Show(obj.dialogue)
+			return
+		end
+	end
+	-- Sprite interactables: same omnidirectional radius as GetNearbyInteractable, so
+	-- pressing Z near a sprite triggers it from any approach angle. First match wins.
+	if self._spriteManager then
+		local nearbySprites = self._spriteManager:GetNearbyInteractables(x, y, 24)
+		for _, inst in ipairs(nearbySprites) do
+			if inst.dialogue then
+				self._dialogueBox:Show(inst.dialogue, inst.onInteract)
+			elseif inst.onInteract then
+				inst.onInteract()
+			end
 			return
 		end
 	end

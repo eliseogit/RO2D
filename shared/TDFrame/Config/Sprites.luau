@@ -26,6 +26,11 @@
 --                           all fields optional — width/height default to 16 px, offsetX/offsetY to 0
 --                           e.g. collider = { width = 12, height = 20, offsetX = 0, offsetY = 4 }
 --   interactable (boolean)  true = player can press Z to interact
+--   dialogue     (table)    optional default pages shown on interact, e.g.
+--                           { "Hello!", "How are you?" } — a per-room obj.dialogue
+--                           override on the instance still wins when set
+--   onInteract   (function) optional callback; fires after the dialogue completes,
+--                           or immediately when no dialogue is present
 
 local Sprites = {}
 
@@ -131,9 +136,9 @@ Sprites["npc_sheet"] = {
 	interactable = false,
 }
 
--- ============================================================
--- TEST: Single static sprite used to validate 2D + FP rendering
--- ============================================================
+local testSound = Instance.new("Sound", game.Workspace)
+testSound.SoundId = "rbxassetid://134174568137329"
+
 Sprites["test_object"] = {
 	name         = "Test Object",
 	asset        = "rbxassetid://114794457469422",
@@ -141,8 +146,10 @@ Sprites["test_object"] = {
 	height       = 1.5,
 	animated     = false,
 	collision    = true,
-	collider     = { width = 50, height = 50, offsetX = 0, offsetY = 0 },
-	interactable = false,
+	collider     = { width = 10, height = 10, offsetX = 0, offsetY = 0 },
+	interactable = true,
+	dialogue     = {"Raaa ee aa"},
+	onInteract   = function() testSound:Play() end
 }
 
 return Sprites
