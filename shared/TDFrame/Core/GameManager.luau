@@ -29,6 +29,11 @@ local SpriteManager      = require(TDFrame.Core.SpriteManager)
 local ObjectRenderer     = require(TDFrame.Core.ObjectRenderer)
 local DebugMinimap       = require(TDFrame.Core.DebugMinimap)
 local MobileControls     = require(TDFrame.Core.MobileControls)
+local Multiplayer        = require(TDFrame.Config.Multiplayer)
+local PlayerAnimations   = require(TDFrame.Player.PlayerAnimations)
+-- MultiplayerRemotes / RemoteEntityManager are required lazily inside Init() only
+-- when the flag is on — requiring MultiplayerRemotes on the client WaitForChilds the
+-- replicated remotes, so it must not run in a single-player (flag-off) build.
 
 -- Cardinal facing → radian angle, matching FPController FACING_ANGLES.
 -- Used by the playing onUpdate to feed the minimap a uniform angle representation.
@@ -38,6 +43,128 @@ local FACING_RAD = {
 	left  = math.pi,
 	up    = 3 * math.pi / 2,
 }
+
+-- ============================================================
+-- View-relative (Doom-style) FP sprite facing.
+-- ============================================================
+-- Cardinal facing string → angle in radians. Standard math convention (+X = 0,
+-- CCW positive), but Roblox's +Y points DOWN, so "down"/"south" map to +π/2.
+-- Two separate tables: room sprites use Sprites.luau keys (north/south/east/west),
+-- remote players use PlayerController keys (up/down/left/right).
+local SPRITE_FACING_TO_ANGLE = { east = 0, south = math.pi / 2, west = math.pi, north = -math.pi / 2 }
+local PLAYER_FACING_TO_ANGLE = { right = 0, down  = math.pi / 2, left = math.pi, up    = -math.pi / 2 }
+
+-- Snap an angle (radians) to the nearest cardinal direction key, in whichever
+-- convention the sprite uses. 0°=east/right, 90°=south/down, 180°=west/left,
+-- 270°=north/up — matching FACING_TO_ANGLE with +Y pointing down.
+local SPRITE_DIRS = { "east", "south", "west", "north" }
+local PLAYER_DIRS = { "right", "down", "left", "up" }
+local function angleToDir(angle, isRemote)
+	local a = angle % (2 * math.pi)
+	if a < 0 then a = a + 2 * math.pi end
+	local idx = math.floor(a / (math.pi / 2) + 0.5) % 4
+	return (if isRemote then PLAYER_DIRS else SPRITE_DIRS)[idx + 1]
+end
+
+-- Pre-pass for the FP render only: returns a NEW array where opted-in sprites have
+-- their `asset` replaced by the frame matching the viewer's angle relative to the
+-- sprite's front. The input `states` array is never mutated (2D reuses it as-is).
+-- vx/vy is the viewer's current world position.
+local function resolveViewAngles(states, vx, vy)
+	local out = table.create(#states)
+	for i, state in ipairs(states) do
+		local def        = state.spriteDef
+		local isRemote   = state.viewAngles ~= nil           -- remote players: top-level flag
+		local isRoomView = def ~= nil and def.viewAngles ~= nil  -- room sprites: flag on spriteDef
+
+		-- Not opted in → pass through unchanged.
+		if not isRemote and not isRoomView then
+			out[i] = state
+			continue
+		end
+
+		-- The reference facing comes from state.direction. A nil/non-directional
+		-- ("none") facing, or a key absent from the convention table, passes through.
+		local facingKey   = state.direction
+		local facingAngle = facingKey and (if isRemote then PLAYER_FACING_TO_ANGLE[facingKey] else SPRITE_FACING_TO_ANGLE[facingKey])
+		if not facingAngle then
+			out[i] = state
+			continue
+		end
+
+		-- Angle from sprite to viewer, then the viewer-relative angle in [-π, π]:
+		-- rel is the sprite's facing measured against the line of sight.
+		--   rel = 0  → viewer is in the direction the sprite faces → show FRONT view
+		--   rel = ±π → viewer is behind the sprite → BACK view
+		--   rel = ±π/2 → viewer is to a side → side view
+		local dx            = vx - state.x
+		local dy            = vy - state.y
+		local angleToViewer = math.atan2(dy, dx)
+		local rel           = (angleToViewer - facingAngle + 3 * math.pi) % (2 * math.pi) - math.pi
+
+		-- Map the RELATIVE angle to a sprite key. The front/camera-facing frame is the
+		-- +π/2 key in both conventions ("down" for players, "south" for room sprites).
+		-- rel is negated so the viewer's left/right match the sprite's drawn sides
+		-- (the sheet's side views are mirror images relative to the line of sight);
+		-- front (rel=0) and back (rel=±π) are unaffected by the sign flip. This depends
+		-- on the sprite's facing relative to the viewer, so a spinning sprite cycles
+		-- front/side/back/side.
+		local resolvedAngle = math.pi / 2 - rel
+		local resolvedDir   = angleToDir(resolvedAngle, isRemote)
+		if not resolvedDir then
+			out[i] = state
+			continue
+		end
+
+		-- Build the resolved asset from the resolved direction.
+		local resolvedAsset
+		if isRemote then
+			-- Remote players draw from the shared player sheet; PlayerAnimations is
+			-- their effective directions table. Pick walk vs idle the same way
+			-- RemoteEntityManager:GetStates does, but for the rotated direction.
+			local frames = if state.isMoving
+				then (PlayerAnimations.ANIMATIONS[resolvedDir] or PlayerAnimations.ANIMATIONS.down)
+				else (PlayerAnimations.ANIMATIONS["idle_" .. resolvedDir] or PlayerAnimations.ANIMATIONS.idle_down)
+			resolvedAsset = {
+				kind      = "sheet",
+				sheet     = state.asset.sheet,
+				frameSize = state.asset.frameSize,
+				offset    = frames[state.frameIndex] or frames[1],
+			}
+		else
+			local dirData = def.directions and def.directions[resolvedDir]
+			if not dirData then
+				-- Resolved key missing (e.g. a diagonal absent on a 4-dir sprite).
+				out[i] = state
+				continue
+			end
+			if def.sheet then
+				-- Sheet sprite: dirData is an array of Vector2 offsets, indexed by frame.
+				resolvedAsset = {
+					kind      = "sheet",
+					sheet     = (state.asset and state.asset.sheet) or def.sheet,
+					frameSize = (state.asset and state.asset.frameSize) or def.frameSize,
+					offset    = dirData[state.frameIndex] or dirData[1],
+				}
+			elseif type(dirData) == "table" then
+				-- Animated directional: array of asset IDs.
+				resolvedAsset = { kind = "asset", asset = dirData[state.frameIndex] or dirData[1] }
+			else
+				-- Static directional: single asset ID.
+				resolvedAsset = { kind = "asset", asset = dirData }
+			end
+		end
+
+		-- Shallow copy with only `asset` replaced; every other field is preserved.
+		local copy = {}
+		for k, v in pairs(state) do
+			copy[k] = v
+		end
+		copy.asset = resolvedAsset
+		out[i] = copy
+	end
+	return out
+end
 
 local GameManager = {}
 
@@ -54,6 +181,69 @@ function GameManager.Init()
 	worldContainer.BackgroundTransparency = 1
 	worldContainer.BorderSizePixel        = 0
 	worldContainer.Parent                 = canvas
+
+	-- 2b. Multiplayer plumbing (opt-in). Everything multiplayer-related is gated on
+	-- MP_ENABLED so the single-player path is byte-for-byte unchanged when the flag
+	-- is off — no remotes required, no remote entities, no extra renderer work.
+	local MP_ENABLED          = Multiplayer.Enabled
+	local remotes             -- MultiplayerRemotes module (server-created RemoteEvents)
+	local remoteEntityManager -- tracks/renders other players in our room
+	local currentRoomName     = Room01.name  -- room the local player currently occupies
+
+	-- Builds the array fed to renderers: room sprites plus, when multiplayer is on,
+	-- remote-player states. Returns roomStates untouched when there are none, so the
+	-- single-player path allocates nothing extra.
+	local function combineStates(roomStates, remoteStates)
+		if not remoteStates or #remoteStates == 0 then return roomStates end
+		local out = table.create(#roomStates + #remoteStates)
+		table.move(roomStates, 1, #roomStates, 1, out)
+		table.move(remoteStates, 1, #remoteStates, #roomStates + 1, out)
+		return out
+	end
+
+	-- FPRenderer caches sprite textures per room from the states handed to
+	-- InitSpriteTextures. Remote players use the shared player sheet, which is not a
+	-- room object, so append a sheet-only state to seed it into the FP texture cache.
+	local function spriteTexInitStates(roomStates)
+		if not MP_ENABLED then return roomStates end
+		local out = table.create(#roomStates + 1)
+		table.move(roomStates, 1, #roomStates, 1, out)
+		out[#out + 1] = { asset = { kind = "sheet", sheet = PlayerAnimations.SHEET } }
+		return out
+	end
+
+	if MP_ENABLED then
+		remotes = require(TDFrame.Shared.MultiplayerRemotes)
+		local RemoteEntityManager = require(TDFrame.Core.RemoteEntityManager)
+		remoteEntityManager = RemoteEntityManager.new(worldContainer)
+
+		-- Room join/leave snapshots: add, refresh, or remove a remote player.
+		remotes.PlayerRoomChange.OnClientEvent:Connect(function(payload)
+			remoteEntityManager:HandleRoomChange(payload)
+		end)
+		-- High-frequency position relay for players sharing our room.
+		remotes.PlayerPositionUpdate.OnClientEvent:Connect(function(player, x, y, direction, isMoving)
+			remoteEntityManager:HandlePositionUpdate(player, x, y, direction, isMoving)
+		end)
+	end
+
+	-- Throttled position broadcast shared by the 2D and FP states. Sends at up to
+	-- 10Hz while the position/facing is changing, and drops to a 1Hz heartbeat when
+	-- nothing has changed (keeps the server's last-known value fresh without spam).
+	local POS_SEND_FAST = 0.1   -- min interval between sends when x/y/direction changed
+	local POS_SEND_SLOW = 1.0   -- heartbeat interval when unchanged
+	local sentX, sentY, sentDir  -- last-sent values (nil until first send)
+	local sendAccum = 0          -- time since last send
+	local function maybeSendPosition(dt, x, y, direction, isMoving)
+		sendAccum += dt
+		local changed  = x ~= sentX or y ~= sentY or direction ~= sentDir
+		local interval = if changed then POS_SEND_FAST else POS_SEND_SLOW
+		if sendAccum >= interval then
+			remotes.PlayerPositionUpdate:FireServer(x, y, direction, isMoving)
+			sentX, sentY, sentDir = x, y, direction
+			sendAccum = 0
+		end
+	end
 
 	-- 3. Room + tilemap
 	local roomManager     = RoomManager.new()
@@ -211,7 +401,7 @@ function GameManager.Init()
 			task.spawn(function()
 				fpRenderer:InitSurfaceTextures(newRoom, TileTypes, newCeilingTexId)
 				fpRenderer:InitWallTextures(newRoom, TileTypes)
-				fpRenderer:InitSpriteTextures(newSpriteStates)
+				fpRenderer:InitSpriteTextures(spriteTexInitStates(newSpriteStates))
 			end)
 			interactionHandler:SetRoom(newRoom)
 			local newRoomW = newRoom.cols * newRoom.tileSize
@@ -219,6 +409,15 @@ function GameManager.Init()
 			entity:SetRoomSize(newRoomW, newRoomH)
 			camera:LoadRoom(newRoom, exit.spawnX, exit.spawnY)
 			playerController:Teleport(exit.spawnX, exit.spawnY)
+			-- Announce the new room so the server moves us, despawns our entity for
+			-- the old room's occupants, and hands us the new room's current occupants.
+			currentRoomName = newRoom.name
+			if MP_ENABLED then
+				-- Clear old-room remote players first so they don't render as frozen
+				-- ghosts for the frame before the new room's snapshot arrives.
+				remoteEntityManager:ClearAll()
+				remotes.PlayerRoomChange:FireServer(currentRoomName)
+			end
 			TweenService:Create(overlay, tweenInfo, {BackgroundTransparency = 1}):Play()
 			task.delay(0.4, function()
 				transitioning = false
@@ -286,7 +485,7 @@ function GameManager.Init()
 	task.spawn(function()
 		fpRenderer:InitSurfaceTextures(Room01, TileTypes, ceilingTexId)
 		fpRenderer:InitWallTextures(Room01, TileTypes)
-		fpRenderer:InitSpriteTextures(spriteStates)
+		fpRenderer:InitSpriteTextures(spriteTexInitStates(spriteStates))
 	end)
 
 	-- 11. State machine
@@ -317,8 +516,9 @@ function GameManager.Init()
 				stateMachine:Enter("paused")
 				return
 			end
-			if not dialogueBox:IsActive() then
-				local moveVector = inputHandler:GetMoveVector()
+			local dialogueActive = dialogueBox:IsActive()
+			local moveVector     = inputHandler:GetMoveVector()
+			if not dialogueActive then
 				playerController:Step(dt, moveVector)
 			else
 				-- Freeze player animation to idle while dialogue is open.
@@ -330,11 +530,21 @@ function GameManager.Init()
 			-- Sprite system: advance animation/direction state, then push to 2D renderer.
 			local px2d, py2d = entity:GetPosition()
 			spriteManager:Update(dt, px2d, py2d)
-			objectRenderer:Update(spriteManager:GetSpriteStates(), px2d, py2d)
+			local roomStates2d   = spriteManager:GetSpriteStates()
+			local renderStates2d = roomStates2d
+			if MP_ENABLED then
+				-- Advance remote players (smoothing + walk cycle), report our own
+				-- position (throttled), then fold remote players into the 2D draw set.
+				remoteEntityManager:Update(dt)
+				local moving = (not dialogueActive) and moveVector ~= Vector2.zero
+				maybeSendPosition(dt, px2d, py2d, playerController:GetFacing(), moving)
+				renderStates2d = combineStates(roomStates2d, remoteEntityManager:GetStates())
+			end
+			objectRenderer:Update(renderStates2d, px2d, py2d)
 			debugMinimap:Update(
 				px2d, py2d,
 				FACING_RAD[playerController:GetFacing()] or 0,
-				spriteManager:GetSpriteStates()
+				roomStates2d
 			)
 			local nearby = interactionHandler:GetNearbyInteractable()
 			if nearby then
@@ -426,14 +636,29 @@ function GameManager.Init()
 			local px, py = fpController:GetPosition()
 			-- Advance sprite animation/direction from FP position before drawing.
 			spriteManager:Update(dt, px, py)
+			local roomStatesFp   = spriteManager:GetSpriteStates()
+			local renderStatesFp = roomStatesFp
+			if MP_ENABLED then
+				remoteEntityManager:Update(dt)
+				-- FP movement comes from the same InputHandler move vector that
+				-- FPController:Step consumes; gated by dialogue like the Step call above.
+				local moving = (not dialogueBox:IsActive()) and inputHandler:GetMoveVector() ~= Vector2.zero
+				maybeSendPosition(dt, px, py, fpController:GetFacing(), moving)
+				renderStatesFp = combineStates(roomStatesFp, remoteEntityManager:GetStates())
+			end
 			local slices = fpEngine:Cast(px, py, fpController:GetAngle(), FP_DIST)
 			fpRenderer:RenderWalls(slices, fpController:GetPitchOffset())
 			fpRenderer:RenderSurfaces(px, py, fpController:GetAngle(), FP_FOV, fpController:GetPitchOffset())
+			-- FP only: resolve view-relative facing for the viewer's current position.
+			-- px/py come from fpController (the live FP viewer position); `entity` is not
+			-- driven while in FP, so its position is stale here. resolveViewAngles returns
+			-- a new array, leaving renderStatesFp untouched for any 2D reuse.
+			local fpStates = resolveViewAngles(renderStatesFp, px, py)
 			fpRenderer:RenderSprites(
-				spriteManager:GetSpriteStates(),
+				fpStates,
 				px, py, fpController:GetAngle(), FP_FOV, fpController:GetPitchOffset()
 			)
-			debugMinimap:Update(px, py, fpController:GetAngle(), spriteManager:GetSpriteStates())
+			debugMinimap:Update(px, py, fpController:GetAngle(), roomStatesFp)
 		end,
 	})
 
@@ -443,6 +668,11 @@ function GameManager.Init()
 		TweenService:Create(overlay, tweenInfo, {BackgroundTransparency = 0}):Play()
 		task.delay(0.4, function()
 			stateMachine:Enter("playing")
+			-- Announce our starting room so the server registers us and exchanges
+			-- occupant snapshots with anyone already in Room01.
+			if MP_ENABLED then
+				remotes.PlayerRoomChange:FireServer(currentRoomName)
+			end
 			TweenService:Create(overlay, tweenInfo, {BackgroundTransparency = 1}):Play()
 		end)
 	end)

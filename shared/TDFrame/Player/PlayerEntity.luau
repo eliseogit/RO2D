@@ -2,30 +2,21 @@
 -- Position is stored as raw pixels in room space (not canvas scale), and converted
 -- to UDim2 scale on every SetPosition call so the sprite always aligns with the
 -- collision grid regardless of room size.
-local SHEET     = "rbxassetid://105083021677710"
-local FRAME_W   = 24   -- pixel width of one frame
-local FRAME_H   = 32   -- pixel height of one frame
-local DISPLAY_W = 32   -- display width in pixels (was 32)
-local DISPLAY_H = 32   -- display height in pixels
-local WALK_FPS  = 8    -- frames per second while walking
-local IDLE_FPS  = 4    -- frames per second while idle (single frame states, kept for future use)
+-- Sheet/frame constants and the ANIMATIONS frame table live in PlayerAnimations so
+-- remote players can reuse them; the values below are pulled from that module.
+local PlayerAnimations = require(script.Parent.PlayerAnimations)
+
+local SHEET      = PlayerAnimations.SHEET
+local FRAME_W    = PlayerAnimations.FRAME_W   -- pixel width of one frame
+local FRAME_H    = PlayerAnimations.FRAME_H   -- pixel height of one frame
+local ANIMATIONS = PlayerAnimations.ANIMATIONS
+local WALK_FPS   = PlayerAnimations.WALK_FPS   -- frames per second while walking
+local IDLE_FPS   = PlayerAnimations.IDLE_FPS   -- frames per second while idle (single frame states)
+local DISPLAY_W  = 32   -- display width in pixels (was 32)
+local DISPLAY_H  = 32   -- display height in pixels
 
 local PlayerEntity = {}
 PlayerEntity.__index = PlayerEntity
-
--- Walk cycle: col1 (arm A) -> col2 (idle/neutral) -> col3 (arm B) -> col2 (idle/neutral) -> repeat
--- Idle: col2 only — neutral standing pose, single frame, no cycling
--- ImageRectOffset = Vector2.new((col-1)*FRAME_W, (row-1)*FRAME_H)
-local ANIMATIONS = {
-	up         = { Vector2.new(0,0),  Vector2.new(24,0),  Vector2.new(48,0),  Vector2.new(24,0)  },
-	right      = { Vector2.new(0,32), Vector2.new(24,32), Vector2.new(48,32), Vector2.new(24,32) },
-	down       = { Vector2.new(0,64+1), Vector2.new(24,64), Vector2.new(48,64), Vector2.new(24,64) },
-	left       = { Vector2.new(0,96), Vector2.new(24,96), Vector2.new(48,96), Vector2.new(24,96) },
-	idle_up    = { Vector2.new(24, 0)  },
-	idle_right = { Vector2.new(24, 32) },
-	idle_down  = { Vector2.new(24, 64) },
-	idle_left  = { Vector2.new(24, 96) },
-}
 
 function PlayerEntity.new(canvas: Frame, startX: number, startY: number, roomData)
 	local self = setmetatable({}, PlayerEntity)

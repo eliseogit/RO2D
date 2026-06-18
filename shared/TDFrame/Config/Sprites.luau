@@ -17,6 +17,14 @@
 --   directions   (table)    keyed by "north"/"south"/"east"/"west" (and diagonals for 8-dir)
 --                           value is asset ID (static) or array of asset IDs (animated)
 --                           or array of Vector2 offsets (sprite sheet)
+--   viewAngles   (number)   optional — 4 or 8. When set, FP view selects the
+--                           displayed frame based on the viewer's angle relative
+--                           to this sprite's facing direction (Doom-style rotation).
+--                           The directions table must contain the corresponding
+--                           cardinal keys (north/south/east/west). When nil/absent,
+--                           current behavior: the direction key follows the sprite's
+--                           own world-facing, no viewer-angle computation.
+--                           2D top-down view is unaffected regardless of this field.
 --   fps          (number)   animation frames per second (0 or nil = no animation)
 --   animated     (boolean)  true = cycles through frames; false = static
 --   width        (number)   sprite width in tile units
@@ -124,6 +132,7 @@ Sprites["npc_sheet"] = {
 	frameSize = Vector2.new(24, 32),
 	animated  = true,
 	fps       = 8,
+	viewAngles = 4,
 	directions = {
 		south = { Vector2.new(0,0),  Vector2.new(24,0),  Vector2.new(48,0)  },
 		north = { Vector2.new(0,32), Vector2.new(24,32), Vector2.new(48,32) },

@@ -82,8 +82,10 @@ function ObjectRenderer:LoadRoom(roomData, spriteStates)
 
 		local label = Instance.new("ImageLabel")
 		label.Name                   = "Sprite_" .. state.id
-		-- AnchorPoint (0.5, 1) = center bottom: sprite stands on its world position.
-		label.AnchorPoint            = Vector2.new(0.5, 1)
+		-- Default AnchorPoint (0.5, 1) = center bottom: the sprite stands on its
+		-- world position ("feet"). centerAnchored states (e.g. remote players) treat
+		-- (x, y) as the sprite CENTER instead, so anchor at (0.5, 0.5).
+		label.AnchorPoint            = if state.centerAnchored then Vector2.new(0.5, 0.5) else Vector2.new(0.5, 1)
 		label.Size                   = UDim2.fromScale(pxW / self._roomW, pxH / self._roomH)
 		label.Position               = UDim2.fromScale(state.x / self._roomW, state.y / self._roomH)
 		label.BackgroundTransparency = 1
@@ -96,6 +98,35 @@ function ObjectRenderer:LoadRoom(roomData, spriteStates)
 
 		self._labels[state.id] = label
 	end
+end
+
+-- Returns the existing label for a sprite state, or lazily creates one. Used by
+-- Update() for sprites that appear at runtime rather than at LoadRoom (e.g. remote
+-- players, who join/leave dynamically and so can't be pre-allocated). Mirrors the
+-- per-sprite allocation in LoadRoom. Returns nil if the state carries no spriteDef.
+function ObjectRenderer:_ensureLabel(state)
+	local label = self._labels[state.id]
+	if label then return label end
+
+	local def = state.spriteDef
+	if not def then return nil end
+
+	local pxW = def.width  * self._tileSize * self._displayScale
+	local pxH = def.height * self._tileSize * self._displayScale
+
+	label = Instance.new("ImageLabel")
+	label.Name                   = "Sprite_" .. tostring(state.id)
+	-- Mirror LoadRoom: centerAnchored states (e.g. remote players) treat (x, y) as
+	-- the sprite CENTER; everything else keeps the bottom-center "feet" default.
+	label.AnchorPoint            = if state.centerAnchored then Vector2.new(0.5, 0.5) else Vector2.new(0.5, 1)
+	label.Size                   = UDim2.fromScale(pxW / self._roomW, pxH / self._roomH)
+	label.BackgroundTransparency = 1
+	label.BorderSizePixel        = 0
+	label.Visible                = not self._hiddenForFP
+	label.Parent                 = self._container
+
+	self._labels[state.id] = label
+	return label
 end
 
 -- Applies asset data to a label — handles both single asset and sprite sheet patterns.
@@ -123,9 +154,15 @@ end
 -- the collider set actually changes, e.g. after LoadRoom).
 -- The player position arguments are optional and only used by the debug overlay.
 function ObjectRenderer:Update(spriteStates, playerX, playerY)
+	-- Track which ids appear this frame so labels for departed dynamic sprites
+	-- (e.g. a remote player who left the room) can be culled below. Room sprites
+	-- are always present, so nothing is culled in the single-player path.
+	local present = {}
+
 	for _, state in ipairs(spriteStates) do
-		local label = self._labels[state.id]
+		local label = self:_ensureLabel(state)
 		if not label then continue end
+		present[state.id] = true
 
 		-- Update position.
 		label.Position = UDim2.fromScale(
@@ -138,6 +175,14 @@ function ObjectRenderer:Update(spriteStates, playerX, playerY)
 
 		-- Update visual asset (frame/direction may have changed).
 		self:_applyAsset(label, state.asset, state.spriteDef)
+	end
+
+	-- Cull labels whose ids are no longer present (departed remote players).
+	for id, label in pairs(self._labels) do
+		if not present[id] then
+			label:Destroy()
+			self._labels[id] = nil
+		end
 	end
 
 	self:_updateHitboxes(spriteStates)
