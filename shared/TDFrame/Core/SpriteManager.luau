@@ -143,6 +143,10 @@ function SpriteManager:LoadRoom(roomData)
 			frameIndex   = 1,
 			frameCount   = frameCount,
 			direction    = "south",          -- default; updated each frame
+			-- Optional fixed world orientation ("north"/"south"/"east"/"west") for
+			-- Doom-style FP rotation. nil when the room object omits `facing` — most
+			-- sprites keep viewer-tracking. Stored as-is; SpriteManager never uses it.
+			worldFacing  = obj.facing or nil,
 		}
 	end
 end
@@ -190,6 +194,9 @@ function SpriteManager:GetSpriteStates()
 			asset      = getCurrentAsset(inst.spriteDef, inst.direction, inst.frameIndex),
 			direction  = inst.direction,
 			frameIndex = inst.frameIndex,
+			-- Fixed world orientation for FP view-angle resolution; nil for
+			-- viewer-tracking sprites. resolveViewAngles reads this; renderers ignore it.
+			worldFacing = inst.worldFacing,
 		}
 	end
 	return states

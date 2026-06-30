@@ -12,8 +12,12 @@
 -- Position/room payloads come from clients, so they are lightly validated before
 -- being trusted (a malformed packet is dropped, not propagated).
 local Players = game:GetService("Players")
+local RS      = game:GetService("ReplicatedStorage")
 
-local Remotes = require(script.Parent.Parent.Shared.MultiplayerRemotes)
+local Remotes = require(
+	RS:WaitForChild("Shared"):WaitForChild("TDFrame")
+		:WaitForChild("Shared"):WaitForChild("MultiplayerRemotes")
+)
 
 local PlayerRegistry = {}
 

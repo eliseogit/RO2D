@@ -17,14 +17,19 @@ function GameStateMachine:Register(name: string, state: any)
 	self._states[name] = state
 end
 
-function GameStateMachine:Enter(name: string)
+-- `data` is an optional payload forwarded to the new state's onEnter. Existing
+-- registrations declare onEnter = function() ... end and simply ignore it (Luau
+-- discards extra arguments), so this is fully backward-compatible — only states
+-- that opt in to reading a parameter see it. Used by the server-driven
+-- ForceStateTransition path to pass context into a forced transition.
+function GameStateMachine:Enter(name: string, data: any?)
 	if self._current then  -- only fire onExit if we are actually in a state (guards against the very first Enter call)
 		local prev = self._states[self._current]
 		if prev and prev.onExit then prev.onExit() end
 	end
 	self._current = name
 	local next = self._states[name]
-	if next and next.onEnter then next.onEnter() end
+	if next and next.onEnter then next.onEnter(data) end
 end
 
 function GameStateMachine:Update(dt: number)

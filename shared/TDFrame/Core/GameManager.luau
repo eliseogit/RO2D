@@ -27,6 +27,12 @@ local TileTypes          = require(TDFrame.Config.TileTypes)
 local Sprites            = require(TDFrame.Config.Sprites)
 local SpriteManager      = require(TDFrame.Core.SpriteManager)
 local ObjectRenderer     = require(TDFrame.Core.ObjectRenderer)
+-- Client-only module, lives in StarterPlayerScripts.Client.TDFrame (replicated to
+-- the player as PlayerScripts.Client.TDFrame). GameManager is a client module
+-- (required from init.client.luau), so LocalPlayer is valid here.
+local ClientTD           = game:GetService("Players").LocalPlayer
+	:WaitForChild("PlayerScripts"):WaitForChild("Client"):WaitForChild("TDFrame")
+local PrivateState       = require(ClientTD.PrivateState)
 local DebugMinimap       = require(TDFrame.Core.DebugMinimap)
 local MobileControls     = require(TDFrame.Core.MobileControls)
 local Multiplayer        = require(TDFrame.Config.Multiplayer)
@@ -83,9 +89,18 @@ local function resolveViewAngles(states, vx, vy)
 			continue
 		end
 
-		-- The reference facing comes from state.direction. A nil/non-directional
-		-- ("none") facing, or a key absent from the convention table, passes through.
-		local facingKey   = state.direction
+		-- The reference facing. Remotes always use state.direction (their authoritative
+		-- world-facing from PlayerController). Room sprites prefer a declared fixed
+		-- world orientation (state.worldFacing) so the view-angle math is meaningful,
+		-- falling back to the viewer-tracked state.direction when none is authored.
+		-- A nil/non-directional ("none") facing, or a key absent from the convention
+		-- table, passes through unchanged.
+		local facingKey
+		if isRemote then
+			facingKey = state.direction
+		else
+			facingKey = state.worldFacing or state.direction
+		end
 		local facingAngle = facingKey and (if isRemote then PLAYER_FACING_TO_ANGLE[facingKey] else SPRITE_FACING_TO_ANGLE[facingKey])
 		if not facingAngle then
 			out[i] = state
@@ -490,6 +505,23 @@ function GameManager.Init()
 
 	-- 11. State machine
 	stateMachine = GameStateMachine.new()
+
+	-- Server-driven state transitions. Connected here (rather than in the MP_ENABLED
+	-- block above) because stateMachine must already exist to be captured as an
+	-- upvalue. No stateName validation: GameStateMachine:Enter handles an unknown
+	-- name gracefully (no registered state → onEnter skipped, _current still updates).
+	if MP_ENABLED then
+		remotes.ForceStateTransition.OnClientEvent:Connect(function(stateName, data)
+			stateMachine:Enter(stateName, data)
+		end)
+
+		-- Private per-player state channel. GameManager owns the connection; the
+		-- PrivateState module is pure storage/dispatch. Client game code requires
+		-- PlayerScripts.Client.TDFrame.PrivateState directly to Get()/OnChanged().
+		remotes.PrivateStateUpdate.OnClientEvent:Connect(function(key, value)
+			PrivateState._handleUpdate(key, value)
+		end)
+	end
 
 	stateMachine:Register("title", {
 		onEnter = function()

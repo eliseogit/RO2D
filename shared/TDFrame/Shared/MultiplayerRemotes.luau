@@ -11,6 +11,22 @@
 --       payload: { player, roomName, x?, y?, direction?, leaving }
 --       Reliable: join/leave/room-membership signals must not be dropped.
 --
+--   ForceStateTransition (RemoteEvent)
+--       direction: server → client only
+--       payload: stateName (string), data (table?)
+--       Reliable: an infrequent, important control signal that forces the client
+--       into a GameStateMachine state; must not be dropped. data is optional and
+--       passed straight through to stateMachine:Enter(stateName, data).
+--
+--   PrivateStateUpdate (RemoteEvent)
+--       direction: server → ONE specific client only (never broadcast)
+--       payload: key (string), value (any)
+--       Reliable: private per-player state (role assignment, secret objectives,
+--       hidden game state) is infrequent and must not be dropped. The framework
+--       does NOT validate or transform `value` — it passes through verbatim, so
+--       callers must send only RemoteEvent-safe types: string, number, boolean,
+--       or a plain table of those. No functions, metatables, or Instances.
+--
 -- UnreliableRemoteEvent is a first-class Roblox Instance class created the same way
 -- as RemoteEvent (Instance.new("UnreliableRemoteEvent")); see
 -- https://create.roblox.com/docs/reference/engine/classes/UnreliableRemoteEvent.
@@ -40,6 +56,8 @@ local function buildServer()
 	return {
 		PlayerPositionUpdate = ensure("PlayerPositionUpdate", "UnreliableRemoteEvent"),
 		PlayerRoomChange     = ensure("PlayerRoomChange", "RemoteEvent"),
+		ForceStateTransition = ensure("ForceStateTransition", "RemoteEvent"),
+		PrivateStateUpdate   = ensure("PrivateStateUpdate", "RemoteEvent"),
 	}
 end
 
@@ -48,6 +66,8 @@ local function findClient()
 	return {
 		PlayerPositionUpdate = folder:WaitForChild("PlayerPositionUpdate"),
 		PlayerRoomChange     = folder:WaitForChild("PlayerRoomChange"),
+		ForceStateTransition = folder:WaitForChild("ForceStateTransition"),
+		PrivateStateUpdate   = folder:WaitForChild("PrivateStateUpdate"),
 	}
 end
 
