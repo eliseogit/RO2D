@@ -70,4 +70,16 @@ return {
 	objects = {
 		{ type = "test_object", x = 480, y = 208 },
 	},
+	-- Static light emitters (torches / lamps). Fixed world positions in PIXELS (like spawnX/objects).
+	-- radius is in tile units, intensity in [0,1]. mode defaults to "radial"; add mode="cone" with a
+	-- fixed `facing` (radians) + coneAngle/coneEdge for a directional sconce. Baked into a per-tile
+	-- lightmap at room load (Lighting.bakeEmitters) and added on top of ambient + player light.
+	emitters = {
+		{ x = 400,  y = 200, radius = 6, intensity = 0.9 },
+		{ x = 720,  y = 320, radius = 6, intensity = 0.9 },
+		{ x = 1100, y = 240, radius = 7, intensity = 1.0 },
+		-- Directional sconce: cone pointing down (+Y), ~35° half-angle with a 10° soft edge.
+		{ x = 560, y = 100, radius = 8, intensity = 1.0,
+		  mode = "cone", facing = math.rad(90), coneAngle = math.rad(35), coneEdge = math.rad(10) },
+	},
 }

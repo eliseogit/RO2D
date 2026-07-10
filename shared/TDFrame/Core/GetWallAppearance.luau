@@ -3,11 +3,14 @@
 --   1. tileMeta[row][col]                         — per-tile override authored in the room data
 --   2. tileTypes[tileType].textureSets[setName]   — global type default, set by roomData.textureSet
 --   3. FALLBACK                                   — magenta sentinel so missing textures are obvious
--- Returns a table { textures: {face?: string}, color: Color3, textureSize: Vector2 }.
+-- Returns a table { textures: {face?: string}, color: Color3, textureSize: Vector2, light: number? }.
+-- `light` is the per-tile ambient override (from tileMeta only); nil means "no override",
+-- and the caller (FPRenderer) resolves the ambient from room/global defaults instead.
 local FALLBACK = {
 	textures    = {},
 	color       = Color3.fromRGB(255, 0, 255),
 	textureSize = Vector2.new(64, 64),
+	light       = nil,  -- no per-tile ambient override
 }
 
 local function GetWallAppearance(roomData, tileTypes, row, col)
@@ -22,6 +25,7 @@ local function GetWallAppearance(roomData, tileTypes, row, col)
 				textures    = m.textures    or {},
 				color       = m.color       or FALLBACK.color,
 				textureSize = m.textureSize or FALLBACK.textureSize,
+				light       = m.light,  -- per-tile ambient override; nil if absent
 			}
 		end
 	end
@@ -39,6 +43,7 @@ local function GetWallAppearance(roomData, tileTypes, row, col)
 		textures    = textureSet.textures    or {},
 		color       = textureSet.color       or FALLBACK.color,
 		textureSize = textureSet.textureSize or FALLBACK.textureSize,
+		light       = nil,  -- no per-type light level; ambient resolved from room/global default
 	}
 end
 

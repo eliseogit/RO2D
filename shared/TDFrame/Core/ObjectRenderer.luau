@@ -6,6 +6,10 @@
 -- matching how RPG games like Undertale/Omori handle depth.
 -- Sprites scale with tileSize * displayScale to stay proportional to the tile grid.
 
+-- Shared brightness math (same module FPRenderer uses) so top-down sprites light identically to
+-- FP sprites — no jarring shift when switching views.
+local Lighting = require(script.Parent.Lighting)
+
 local ObjectRenderer = {}
 ObjectRenderer.__index = ObjectRenderer
 
@@ -48,8 +52,32 @@ function ObjectRenderer.new(worldContainer, roomData, spriteStates)
 	self._roomH          = 0
 	self._tileSize       = 16
 	self._displayScale   = 1
+	self._lightingCfg    = nil   -- set via SetLightingConfig(); nil = no tint (full brightness)
+	self._emitterMap     = nil   -- set via SetEmitters(); combined static+dynamic lightmap (unused for sprites)
+	self._spriteBaseMap  = nil   -- set via SetSpriteEmitters(); STATIC-only lightmap for sprite lighting
+	self._dynamicEmitters = nil  -- set via SetSpriteEmitters(); live dynamic emitters, summed per sprite (skip self)
 	self:LoadRoom(roomData, spriteStates)
 	return self
+end
+
+-- Stores the live LightingConfig table (same instance FPRenderer holds); held by reference so
+-- debug-panel edits take effect on the next Update.
+function ObjectRenderer:SetLightingConfig(cfg)
+	self._lightingCfg = cfg
+end
+
+-- Stores the baked static-emitter lightmap for this room (from Lighting.bakeEmitters); held by
+-- reference. nil = the room has no emitters, so sprites get no emitter contribution.
+function ObjectRenderer:SetEmitters(map)
+	self._emitterMap = map
+end
+
+-- Sprite lighting sources, separate from the surface map so a player is NOT lit by their own flashlight.
+-- staticMap = the room's baked static emitters; dynamicList = live remote-player emitters (each tagged
+-- with `id`), summed per sprite excluding the sprite's own id. Either may be nil.
+function ObjectRenderer:SetSpriteEmitters(staticMap, dynamicList)
+	self._spriteBaseMap   = staticMap
+	self._dynamicEmitters = dynamicList
 end
 
 -- Destroys all existing sprite labels and creates new ones for the new room.
@@ -152,12 +180,31 @@ end
 -- Called every Heartbeat from GameManager with fresh sprite states from SpriteManager.
 -- Mutates existing labels — no allocation in this path (hitbox creation only fires when
 -- the collider set actually changes, e.g. after LoadRoom).
--- The player position arguments are optional and only used by the debug overlay.
-function ObjectRenderer:Update(spriteStates, playerX, playerY)
+-- The player position arguments are optional and only used by the debug overlay and lighting.
+-- `facing` (radians, cardinal in 2-D) drives cone/flashlight modes; omit for no directional light.
+function ObjectRenderer:Update(spriteStates, playerX, playerY, facing)
 	-- Track which ids appear this frame so labels for departed dynamic sprites
 	-- (e.g. a remote player who left the room) can be culled below. Room sprites
 	-- are always present, so nothing is culled in the single-player path.
 	local present = {}
+
+	-- Per-sprite lighting is applied when a config is set and we have the player position.
+	-- Matches FP's whole-sprite radial/cone/flashlight-wedge shading via the shared module.
+	local cfg      = self._lightingCfg
+	-- Disabled = fully flat: sprites render at full brightness (white tint), skipping computeBrightness.
+	local disabled = cfg ~= nil and cfg.enabled == false
+	local lit      = cfg ~= nil and playerX ~= nil and not disabled
+	local posX     = if lit then playerX / self._tileSize else 0
+	local posY     = if lit then playerY / self._tileSize else 0
+	local face     = facing or 0
+	local computeBrightness = Lighting.computeBrightness
+	-- Emitter light for sprites: STATIC map + live OTHER players' flashlights (a player is never lit by
+	-- their own beam — id match is skipped below), fog-gated by player→sprite distance like the overlay.
+	local spriteMap      = self._spriteBaseMap
+	local dynEmitters    = self._dynamicEmitters
+	local sampleEmitters = Lighting.sampleEmitters
+	local emitterContrib = Lighting.emitterContrib
+	local maxDist        = Lighting.MAX_DIST
 
 	for _, state in ipairs(spriteStates) do
 		local label = self:_ensureLabel(state)
@@ -175,6 +222,34 @@ function ObjectRenderer:Update(spriteStates, playerX, playerY)
 
 		-- Update visual asset (frame/direction may have changed).
 		self:_applyAsset(label, state.asset, state.spriteDef)
+
+		-- Per-sprite brightness (side=0, no per-tile ambient; dist = euclidean player→sprite).
+		if lit then
+			local wx = state.x / self._tileSize
+			local wy = state.y / self._tileSize
+			local dx = wx - posX
+			local dy = wy - posY
+			local dist = math.sqrt(dx * dx + dy * dy)
+			local b = computeBrightness(playerX, playerY, wx, wy, dist, 0, face, cfg, nil)
+			if spriteMap or dynEmitters then
+				local emitterTotal = if spriteMap then sampleEmitters(spriteMap, wx, wy) else 0
+				if dynEmitters then
+					for _, e in ipairs(dynEmitters) do
+						if e.id ~= state.id then
+							emitterTotal = emitterTotal + emitterContrib(
+								e.ex, e.ey, wx, wy,
+								e.radius, e.intensity, e.mode, e.facing, e.coneAngle, e.coneEdge
+							)
+						end
+					end
+				end
+				b = b + math.clamp(1 - dist / maxDist, 0, 1) * emitterTotal
+				if b > 1 then b = 1 end
+			end
+			label.ImageColor3 = Color3.new(b, b, b)
+		elseif disabled then
+			label.ImageColor3 = Color3.new(1, 1, 1)
+		end
 	end
 
 	-- Cull labels whose ids are no longer present (departed remote players).

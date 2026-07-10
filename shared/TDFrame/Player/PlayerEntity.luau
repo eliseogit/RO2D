@@ -12,8 +12,8 @@ local FRAME_H    = PlayerAnimations.FRAME_H   -- pixel height of one frame
 local ANIMATIONS = PlayerAnimations.ANIMATIONS
 local WALK_FPS   = PlayerAnimations.WALK_FPS   -- frames per second while walking
 local IDLE_FPS   = PlayerAnimations.IDLE_FPS   -- frames per second while idle (single frame states)
-local DISPLAY_W  = 32   -- display width in pixels (was 32)
-local DISPLAY_H  = 32   -- display height in pixels
+local DISPLAY_W  = 32   -- display width in pixels (set 32)
+local DISPLAY_H  = 32   -- display height in pixels (set 32)
 
 local PlayerEntity = {}
 PlayerEntity.__index = PlayerEntity
@@ -97,6 +97,13 @@ function PlayerEntity:Update(dt: number)
 		self._animFrame = (self._animFrame % #frames) + 1
 		self._label.ImageRectOffset = frames[self._animFrame]
 	end
+end
+
+-- Tints the sprite by an environmental brightness scalar [0, 1] (1 = untinted). Multiplies the sheet
+-- texture the same way ObjectRenderer shades other sprites, so the local player sits in the same
+-- lighting as everything else in the top-down view. Called each frame by GameManager.
+function PlayerEntity:SetBrightness(b: number)
+	self._label.ImageColor3 = Color3.new(b, b, b)
 end
 
 function PlayerEntity:GetLabel(): ImageLabel
