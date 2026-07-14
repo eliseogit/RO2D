@@ -25,8 +25,13 @@ local FPRenderer         = require(TDFrame.Core.FPRenderer)
 local FPController       = require(TDFrame.Core.FPController)
 local TileTypes          = require(TDFrame.Config.TileTypes)
 local LightingConfig     = require(TDFrame.Config.LightingConfig)
+local Performance        = require(TDFrame.Config.Performance)
+local ParallelSurfaces   = require(TDFrame.Core.ParallelSurfaces)
+local ParallelWalls      = require(TDFrame.Core.ParallelWalls)
+local ParallelOverlay    = require(TDFrame.Core.ParallelOverlay)
 local Lighting           = require(TDFrame.Core.Lighting)
 local Sprites            = require(TDFrame.Config.Sprites)
+local Profiler           = require(TDFrame.Core.Profiler)
 local SpriteManager      = require(TDFrame.Core.SpriteManager)
 local ObjectRenderer     = require(TDFrame.Core.ObjectRenderer)
 -- Client-only module, lives in StarterPlayerScripts.Client.TDFrame (replicated to
@@ -186,6 +191,11 @@ end
 local GameManager = {}
 
 function GameManager.Init()
+	-- Build tag: bump when changing render-path code so published-place profiler runs are
+	-- attributable to a specific build (a stale publish is indistinguishable from a no-op
+	-- optimization otherwise).
+	print("[TDFrame] render build 2026-07-14d")
+
 	-- 1. Canvas
 	local renderer = Renderer.new()
 	local canvas   = renderer:GetCanvas()
@@ -387,6 +397,8 @@ function GameManager.Init()
 	local stateMachine
 	local fpRenderer
 	local fpController
+	local parallelSurfaces       -- forward-declared: swapRoom re-pushes the new room's static emitters
+	local parallelOverlay        -- forward-declared: swapRoom re-attaches it to the rebuilt tilemap
 	local currentLightingConfig  -- forward-declared so swapRoom can re-push it to the rebuilt tilemap
 	local currentEmitterMap      -- forward-declared: baked static-emitter lightmap, re-baked per room
 	local currentRoom            -- forward-declared: active room table (for tileSize/dims in dynamic emitters)
@@ -411,12 +423,21 @@ function GameManager.Init()
 			-- tilemapRenderer is an upvalue; reassigning it here replaces the old reference.
 			tilemapRenderer = TilemapRenderer.new(worldContainer, newRoom, TileTypes, newRoom.defaultZoom or 1)
 			tilemapRenderer:SetLightingConfig(currentLightingConfig)  -- rebuilt instance needs the config re-pushed
+			-- Re-attach the overlay band workers: the old room container (and their strip
+			-- labels with it) was just destroyed; Attach re-inits them under the new one.
+			if parallelOverlay then
+				tilemapRenderer:SetParallelOverlay(parallelOverlay)
+			end
 			fpRenderer:SetRoomData(newRoom)
 			-- Re-bake static emitters for the new room and push to both views (rebuilt tilemap + fp).
 			currentEmitterMap = Lighting.bakeEmitters(newRoom)
 			fpRenderer:SetEmitters(currentEmitterMap)
 			tilemapRenderer:SetEmitters(currentEmitterMap)
 			objectRenderer:SetEmitters(currentEmitterMap)
+			-- Band workers hold the STATIC map only (dynamics are sent per dispatch).
+			if parallelSurfaces then
+				parallelSurfaces:SetStaticEmitters(currentEmitterMap)
+			end
 			fpRenderer:SetSpriteEmitters(currentEmitterMap, nil)
 			objectRenderer:SetSpriteEmitters(currentEmitterMap, nil)
 			-- Reset the active room + resize the reused dynamic-emitter buffer for the new cell grid.
@@ -468,6 +489,40 @@ function GameManager.Init()
 	fpRenderer         = FPRenderer.new(canvas, Room01)
 	fpRenderer:SetTileTypes(TileTypes)
 
+	-- Parallel surface rendering: actor band workers take over the FP floor/ceiling pass
+	-- (production clients get no native codegen, so the single-threaded pass dominates the
+	-- frame there — see Config/Performance). The template Actor lives in the client tree.
+	if Performance.parallelSurfaces then
+		local workerTemplate = ClientTD:WaitForChild("SurfaceWorkerTemplate")
+		parallelSurfaces = ParallelSurfaces.new(
+			fpRenderer:GetContainer(), workerTemplate, Performance.surfaceWorkers
+		)
+		fpRenderer:SetParallelSurfaces(parallelSurfaces)
+	end
+
+	-- Parallel wall+sprite rendering: vertical strip workers take over the FP wall/sprite
+	-- pass (the close-up flashlight worst case is otherwise ~7-13ms of interpreted pixel
+	-- work on the main thread). Shares the same template Actor; Role="walls" picks the module.
+	if Performance.parallelWalls then
+		local workerTemplate = ClientTD:WaitForChild("SurfaceWorkerTemplate")
+		local parallelWalls = ParallelWalls.new(
+			fpRenderer:GetContainer(), workerTemplate, Performance.wallWorkers
+		)
+		fpRenderer:SetParallelWalls(parallelWalls)
+	end
+
+	-- Parallel top-down light field: band workers render the darkness overlay at
+	-- Performance.overlayResW/H (the single-thread pass is stuck at 240x135, whose stretched
+	-- cells make the 2D flashlight pool blocky). Re-attached to each rebuilt tilemap on swaps.
+	if Performance.parallelOverlay then
+		local workerTemplate = ClientTD:WaitForChild("SurfaceWorkerTemplate")
+		parallelOverlay = ParallelOverlay.new(
+			workerTemplate, Performance.overlayWorkers,
+			Performance.overlayResW, Performance.overlayResH
+		)
+		tilemapRenderer:SetParallelOverlay(parallelOverlay)
+	end
+
 	-- Live-editable copy of the global lighting defaults. The debug panel mutates this
 	-- table in place and re-pushes it via SetLightingConfig; keeping it separate avoids
 	-- mutating the shared LightingConfig module singleton.
@@ -499,6 +554,10 @@ function GameManager.Init()
 	fpRenderer:SetEmitters(currentEmitterMap)
 	tilemapRenderer:SetEmitters(currentEmitterMap)
 	objectRenderer:SetEmitters(currentEmitterMap)
+	-- Band workers hold the STATIC map only; dynamic beams are sent per dispatch instead.
+	if parallelSurfaces then
+		parallelSurfaces:SetStaticEmitters(currentEmitterMap)
+	end
 	-- Sprite lighting sources (static + dynamics). No dynamics at load / in single-player, so sprites
 	-- start lit by static emitters only; the per-frame MP path below supplies live remote beams.
 	fpRenderer:SetSpriteEmitters(currentEmitterMap, nil)
@@ -544,12 +603,21 @@ function GameManager.Init()
 			surfaceMap = Lighting.accumulateEmitters(dynamic, currentEmitterMap, combinedMap)
 		end
 		fpRenderer:SetEmitters(surfaceMap)
-		tilemapRenderer:SetEmitters(surfaceMap)
+		-- 2D overlay: STATIC map + the live dynamic list, evaluated analytically at overlay
+		-- sample points (fallback and band workers alike) — remote beams stay smooth instead
+		-- of quantized to the combined map's lightmap cells. Other consumers keep `surfaceMap`.
+		tilemapRenderer:SetEmitters(currentEmitterMap)
+		tilemapRenderer:SetDynamicEmitters(dynamic)
 		objectRenderer:SetEmitters(surfaceMap)
 
 		-- Sprites: static map + live others (exclude self) — passed straight through to the sprite paths.
 		fpRenderer:SetSpriteEmitters(currentEmitterMap, dynamic)
 		objectRenderer:SetSpriteEmitters(currentEmitterMap, dynamic)
+		-- Band workers evaluate dynamic beams analytically per chunk boundary; hand them the
+		-- prepared list (nil clears) instead of the accumulated combined map.
+		if parallelSurfaces then
+			parallelSurfaces:SetDynamicEmitters(dynamic)
+		end
 		currentDynamicEmitters = dynamic  -- reused by applyPlayerLighting below
 	end
 
@@ -915,7 +983,9 @@ function GameManager.Init()
 				local remoteStates2d = remoteEntityManager:GetStates()
 					renderStates2d = combineStates(roomStates2d, remoteStates2d)
 					-- Rebuild the emitter map with remote players' flashlights before the renderers sample it.
+					Profiler.Begin("2d.emitters")
 					applyDynamicEmitters(remoteStates2d)
+					Profiler.End("2d.emitters")
 			end
 			-- Cardinal facing as radians; drives cone/flashlight direction in top-down lighting.
 			local facing2d = FACING_RAD[playerController:GetFacing()] or 0
@@ -926,8 +996,12 @@ function GameManager.Init()
 			-- Shade the local player sprite by the environment (runs after applyDynamicEmitters above,
 			-- so this frame's remote beams are already resolved).
 			applyPlayerLighting(px2d, py2d)
+			Profiler.Begin("2d.sprites")
 			objectRenderer:Update(renderStates2d, px2d, py2d, facing2d)
+			Profiler.End("2d.sprites")
+			Profiler.Begin("2d.overlay")
 			tilemapRenderer:Update(px2d, py2d, facing2d, camX2d, camY2d, zoom2d)
+			Profiler.End("2d.overlay")
 			debugMinimap:Update(px2d, py2d, facing2d, roomStates2d)
 			local nearby = interactionHandler:GetNearbyInteractable()
 			if nearby then
@@ -1030,21 +1104,31 @@ function GameManager.Init()
 				local remoteStatesFp = remoteEntityManager:GetStates()
 					renderStatesFp = combineStates(roomStatesFp, remoteStatesFp)
 					-- Rebuild the emitter map with remote players' flashlights before the FP renderer samples it.
+					Profiler.Begin("fp.emitters")
 					applyDynamicEmitters(remoteStatesFp)
+					Profiler.End("fp.emitters")
 			end
 			local angle  = fpController:GetAngle()
+			Profiler.Begin("fp.cast")
 			local slices = fpEngine:Cast(px, py, angle, FP_DIST)
+			Profiler.End("fp.cast")
+			Profiler.Begin("fp.walls")
 			fpRenderer:RenderWalls(slices, fpController:GetPitchOffset(), px, py, angle, FP_FOV)
+			Profiler.End("fp.walls")
+			Profiler.Begin("fp.surfaces")
 			fpRenderer:RenderSurfaces(px, py, angle, FP_FOV, fpController:GetPitchOffset())
+			Profiler.End("fp.surfaces")
 			-- FP only: resolve view-relative facing for the viewer's current position.
 			-- px/py come from fpController (the live FP viewer position); `entity` is not
 			-- driven while in FP, so its position is stale here. resolveViewAngles returns
 			-- a new array, leaving renderStatesFp untouched for any 2D reuse.
+			Profiler.Begin("fp.sprites")
 			local fpStates = resolveViewAngles(renderStatesFp, px, py)
 			fpRenderer:RenderSprites(
 				fpStates,
 				px, py, angle, FP_FOV, fpController:GetPitchOffset()
 			)
+			Profiler.End("fp.sprites")
 			debugMinimap:Update(px, py, angle, roomStatesFp)
 		end,
 	})
@@ -1099,7 +1183,10 @@ function GameManager.Init()
 
 	-- Single game loop: all per-frame logic is routed through the active state's onUpdate.
 	RunService.Heartbeat:Connect(function(dt: number)
+		Profiler.Begin("frame")
 		stateMachine:Update(dt)
+		Profiler.End("frame")
+		Profiler.FrameEnd()
 	end)
 end
 

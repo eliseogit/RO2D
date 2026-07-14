@@ -174,12 +174,15 @@ Lighting.emitterContrib = emitterContrib
 
 -- newLightmap: allocate a zeroed emitter lightmap for a room at LIGHTMAP_RES cells per tile. Returns
 -- { rows, cols, res, data } where rows/cols are CELL counts (roomRows*res, roomCols*res) and data is a
--- flat 1-based array indexed (r-1)*cols + c. Cell (r,c) center is tile-unit ((c-0.5)/res, (r-0.5)/res).
+-- zero-initialized f32 BUFFER, 4 bytes per cell, cell (r,c) at byte offset ((r-1)*cols + (c-1)) * 4.
+-- Cell (r,c) center is tile-unit ((c-0.5)/res, (r-0.5)/res). A buffer (not a Lua number array) because
+-- the per-pixel sampling loops read it with buffer.readf32 — a native fastcall, much cheaper than boxed
+-- table indexing — and it's ~8-16x smaller in memory.
 local function newLightmap(roomData)
 	local res  = LIGHTMAP_RES
 	local cols = roomData.cols * res
 	local rows = roomData.rows * res
-	return { rows = rows, cols = cols, res = res, data = table.create(rows * cols, 0) }
+	return { rows = rows, cols = cols, res = res, data = buffer.create(rows * cols * 4) }
 end
 Lighting.newLightmap = newLightmap
 
@@ -192,24 +195,46 @@ Lighting.newLightmap = newLightmap
 local function accumulateEmitters(prepared, baselineMap, outMap)
 	local cols   = outMap.cols
 	local rows   = outMap.rows
-	local invRes = 1 / (outMap.res or 1)
+	local res    = outMap.res or 1
+	local invRes = 1 / res
 	local outData  = outMap.data
 	local baseData = baselineMap and baselineMap.data
-	for r = 1, rows do
-		local wy = (r - 0.5) * invRes
-		local rowOff = (r - 1) * cols
-		for c = 1, cols do
-			local idx = rowOff + c
-			local acc = (baseData and baseData[idx]) or 0
-			local wx = (c - 0.5) * invRes
-			for _, e in ipairs(prepared) do
-				acc = acc + emitterContrib(
+
+	-- Start from the baseline (or darkness) at memcpy speed, then add each emitter only over
+	-- its radius bounding box. The previous whole-map scan was O(rows x cols x emitters) in
+	-- interpreted Luau — ~6ms/frame per remote-player flashlight in production — and almost
+	-- every cell of it lies outside the beam radius where the contribution is exactly 0.
+	-- Clamping incrementally per emitter is identical to the old single post-sum clamp:
+	-- contributions are non-negative and the baked baseline is already clamped to <= 1.
+	if baseData then
+		buffer.copy(outData, 0, baseData)
+	else
+		buffer.fill(outData, 0, 0, rows * cols * 4)
+	end
+
+	for _, e in ipairs(prepared) do
+		-- Cell (r, c) center is tile-unit ((c - 0.5) / res, (r - 0.5) / res); cover every
+		-- cell whose center can be within e.radius of the emitter.
+		local r0 = math.max(1,    math.ceil( (e.ey - e.radius) * res + 0.5))
+		local r1 = math.min(rows, math.floor((e.ey + e.radius) * res + 0.5))
+		local c0 = math.max(1,    math.ceil( (e.ex - e.radius) * res + 0.5))
+		local c1 = math.min(cols, math.floor((e.ex + e.radius) * res + 0.5))
+		for r = r0, r1 do
+			local wy = (r - 0.5) * invRes
+			local rowOff = (r - 1) * cols
+			for c = c0, c1 do
+				local wx = (c - 0.5) * invRes
+				local contrib = emitterContrib(
 					e.ex, e.ey, wx, wy,
 					e.radius, e.intensity, e.mode, e.facing, e.coneAngle, e.coneEdge
 				)
+				if contrib > 0 then
+					local off = (rowOff + c - 1) * 4  -- byte offset in the f32 buffer
+					local v = buffer.readf32(outData, off) + contrib
+					if v > 1 then v = 1 end
+					buffer.writef32(outData, off, v)
+				end
 			end
-			if acc > 1 then acc = 1 end
-			outData[idx] = acc
 		end
 	end
 	return outMap
@@ -269,12 +294,14 @@ local function sampleEmitters(map, wx, wy)
 	local c1c = math.clamp(c0 + 1, 1, cols)
 	local r0c = math.clamp(r0,     1, rows)
 	local r1c = math.clamp(r0 + 1, 1, rows)
-	local o0 = (r0c - 1) * cols
-	local o1 = (r1c - 1) * cols
-	local v00 = data[o0 + c0c]
-	local v10 = data[o0 + c1c]
-	local v01 = data[o1 + c0c]
-	local v11 = data[o1 + c1c]
+	-- Byte offsets into the f32 buffer: cell (r,c) lives at ((r-1)*cols + (c-1)) * 4.
+	-- The -1 for the column term is folded into o0/o1 so each read is o + c*4.
+	local o0 = ((r0c - 1) * cols - 1) * 4
+	local o1 = ((r1c - 1) * cols - 1) * 4
+	local v00 = buffer.readf32(data, o0 + c0c * 4)
+	local v10 = buffer.readf32(data, o0 + c1c * 4)
+	local v01 = buffer.readf32(data, o1 + c0c * 4)
+	local v11 = buffer.readf32(data, o1 + c1c * 4)
 	local top = v00 + (v10 - v00) * tx
 	local bot = v01 + (v11 - v01) * tx
 	return top + (bot - top) * ty

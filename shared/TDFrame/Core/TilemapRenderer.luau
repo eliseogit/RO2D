@@ -11,6 +11,20 @@ local GetWallAppearance = require(script.Parent.GetWallAppearance)
 -- Shared brightness math (same module FPRenderer uses) so the top-down view lights wall tiles with
 -- identical values to the FP view — no jarring shift when switching views.
 local Lighting = require(script.Parent.Lighting)
+-- Frame-time instrumentation: tags the darkness-overlay WritePixelsBuffer commit (nested
+-- inside the 2d.overlay label GameManager wraps around Update) to split loop vs upload cost.
+local Profiler = require(script.Parent.Profiler)
+
+-- Horizontal sampling stride for the darkness overlay: exact lighting eval every OV_STRIDE
+-- buffer pixels, linear interpolation between (the light field is smooth at this scale).
+-- Same technique as FPRenderer's EM_STRIDE. Production clients get no native codegen, so
+-- per-pixel math is the entire cost of this pass.
+local OV_STRIDE     = 4
+local INV_OV_STRIDE = 1 / OV_STRIDE
+
+-- Shared empty dynamic-emitter list for parallel dispatches (SendMessage tuples must not
+-- contain nil holes, and reusing one table avoids a per-frame allocation).
+local EMPTY_DYN = {}
 
 local TilemapRenderer = {}
 TilemapRenderer.__index = TilemapRenderer
@@ -32,6 +46,11 @@ function TilemapRenderer.new(canvas: Frame, roomData, tileTypes, zoom: number?)
 	self._lightingCfg  = nil   -- set via SetLightingConfig(); nil = no lighting applied (uniform)
 	self._emitterMap   = nil   -- set via SetEmitters(); baked static-emitter lightmap (nil = none)
 	self._tileSizePx   = roomData.tileSize   -- world pixels per tile, for player→tile conversion
+	self._roomCols     = roomData.cols       -- room size in tiles, for the parallel overlay's
+	self._roomRows     = roomData.rows       --   room-fraction strip placement
+	self._parallelOverlay = nil   -- ParallelOverlay manager; set via SetParallelOverlay (nil = single-thread)
+	self._dynamicEmitters = nil   -- prepared remote-beam list; set via SetDynamicEmitters (nil = none)
+	self._povHidden       = false -- avoids re-sending "hide" every disabled frame
 
 	-- Layer 1: single full-canvas floor background.
 	-- Floor appearance comes from TileTypes[1] resolved through the room's textureSet.
@@ -126,6 +145,8 @@ function TilemapRenderer.new(canvas: Frame, roomData, tileTypes, zoom: number?)
 	self._floorOverlay = overlay
 	self._floorImg     = floorImg
 	self._floorBuf     = buffer.create(self._floorBufW * self._floorBufH * 4)
+	-- Per-row brightness samples at OV_STRIDE boundaries (see the two-phase pass in Update).
+	self._floorBScratch = table.create(math.floor((self._floorBufW - 1) / 4) + 2, 0)
 
 	return self
 end
@@ -140,6 +161,29 @@ end
 -- has no emitters, so the overlay pass skips emitter sampling entirely. Re-pushed by swapRoom.
 function TilemapRenderer:SetEmitters(map)
 	self._emitterMap = map
+	-- Band workers hold the static map too (identity-guarded in the manager, so the per-frame
+	-- re-push from applyDynamicEmitters only crosses the VM boundary when the map changes).
+	if self._parallelOverlay then
+		self._parallelOverlay:SetStaticEmitters(map)
+	end
+end
+
+-- Stores the prepared dynamic-emitter list (remote-player beams, tile units — the shape
+-- applyDynamicEmitters builds). Evaluated ANALYTICALLY at overlay chunk boundaries — in the
+-- fallback pass and the band workers alike — instead of being baked into the lightmap, so
+-- moving beams render as smoothly as the local player's. nil/empty clears.
+function TilemapRenderer:SetDynamicEmitters(list)
+	self._dynamicEmitters = if list and #list > 0 then list else nil
+end
+
+-- Attaches the ParallelOverlay manager: Update then dispatches the light field to the band
+-- workers (at Performance.overlayResW/H) instead of rendering the 240x135 overlay on this
+-- thread. Must be re-called on every room swap — this renderer and its container are rebuilt,
+-- and Attach re-points the workers' strips at the new container.
+function TilemapRenderer:SetParallelOverlay(mgr)
+	self._parallelOverlay = mgr
+	mgr:Attach(self._container, self._roomCols, self._roomRows)
+	self._floorOverlay.Visible = false
 end
 
 -- Applies brightness to wall tiles (per-tile ImageColor3) and the floor (a viewport-sized darkness
@@ -156,10 +200,13 @@ function TilemapRenderer:Update(playerX, playerY, facing, camX, camY, zoom)
 	-- skips the per-pixel pass. The pass below re-shows the overlay on re-enable.
 	if cfg.enabled == false then
 		self._floorOverlay.Visible = false
+		if self._parallelOverlay and not self._povHidden then
+			self._parallelOverlay:Hide()
+			self._povHidden = true
+		end
 		return
 	end
 
-	local computeBrightness = Lighting.computeBrightness
 	local tileSize = self._tileSizePx
 	local posX = playerX / tileSize
 	local posY = playerY / tileSize
@@ -168,6 +215,12 @@ function TilemapRenderer:Update(playerX, playerY, facing, camX, camY, zoom)
 	-- overlay is positioned/sized (in room-fraction space) to cover exactly the visible world rect, so
 	-- its content lines up with the world-space floor and wall tiles. Alpha = 1-b multiplies the
 	-- surfaces beneath (floor + walls) by b.
+	-- The lighting math is inlined (mirrors Lighting.computeBrightness with side=0, no per-tile
+	-- ambient) and evaluated exactly only at every OV_STRIDE-th pixel of a row, lerped between —
+	-- a cross-module call plus sqrt/atan2 per pixel is what made this pass the top-down
+	-- bottleneck on production clients. The cone/flashlight angle uses acos(dot/dist), which is
+	-- identical to the wrapped-atan2 |rel| the shared helper computes. Keep in sync with
+	-- computeBrightness.
 	if self._floorImg and camX and zoom then
 		local bufW = self._floorBufW
 		local bufH = self._floorBufH
@@ -175,41 +228,151 @@ function TilemapRenderer:Update(playerX, playerY, facing, camX, camY, zoom)
 		local viewW = 960 / zoom  -- visible world px (matches CameraController)
 		local viewH = 540 / zoom
 
+		-- Parallel path: the band workers render the light field at their own (higher)
+		-- resolution; this thread only resolves the frame constants and dispatches. The rect
+		-- is padded half a tile on every side so the strips' one-frame lag can't expose an
+		-- unlit sliver at the screen edge while the camera pans.
+		local pov = self._parallelOverlay
+		if pov and pov:IsConfigured() then
+			local pl        = cfg.playerLight
+			local plEnabled = (pl and pl.enabled) == true
+			local cfgFlat = {
+				ambient   = cfg.roomAmbient or cfg.ambientLight or 1.0,
+				plEnabled = plEnabled,
+				intensity = if plEnabled then pl.intensity else 0,
+				radius    = if plEnabled then pl.radius else 1,
+				mode      = if plEnabled then pl.mode else nil,
+				coneAngle = if plEnabled then (pl.coneAngle or 0) else 0,
+				coneEdge  = if plEnabled then (pl.coneEdge or 0) else 0,
+			}
+			local pad = 0.5  -- tiles
+			pov:Dispatch(
+				camX / tileSize - pad, camY / tileSize - pad,
+				viewW / tileSize + 2 * pad, viewH / tileSize + 2 * pad,
+				posX, posY, facing or 0,
+				cfgFlat, self._dynamicEmitters or EMPTY_DYN
+			)
+			self._povHidden = false
+			return
+		end
+
 		self._floorOverlay.Position = UDim2.fromScale(camX / self._roomWpx, camY / self._roomHpx)
 		self._floorOverlay.Size     = UDim2.fromScale(viewW / self._roomWpx, viewH / self._roomHpx)
 		self._floorOverlay.Visible  = true
 
-		-- Static emitters: additive on top of ambient + player light, sampled from the baked per-tile
-		-- lightmap by world position (nil map = room has no emitters, skipped per pixel).
+		-- Static emitters: additive on top of ambient + player light, sampled from the baked
+		-- lightmap and fogged by player→point distance so both views render a torch identically.
 		local emap = self._emitterMap
+		local dyn  = self._dynamicEmitters  -- remote beams, evaluated analytically (no lightmap quantization)
 		local sampleEmitters = Lighting.sampleEmitters
-		local maxDist = Lighting.MAX_DIST  -- fog the emitter like FP so both views match; drop to un-fog top-down
+		local emitterContrib = Lighting.emitterContrib
+		local invMaxDist = 1 / Lighting.MAX_DIST
 
-		local stepX = viewW / bufW
-		local stepY = viewH / bufH
+		-- Per-call lighting constants (resolved once, not per pixel).
+		local ambient     = cfg.roomAmbient or cfg.ambientLight or 1.0
+		local pl          = cfg.playerLight
+		local plEnabled   = pl and pl.enabled
+		local plIntensity = if plEnabled then pl.intensity  else 0
+		local invRadius   = if plEnabled then 1 / pl.radius else 0
+		local mode        = if plEnabled then pl.mode else nil
+		local coneMode    = mode == "cone"
+		local usesAngle   = coneMode or mode == "flashlight"
+		local fxv         = math.cos(facing or 0)
+		local fyv         = math.sin(facing or 0)
+		local coneAngle   = if usesAngle then pl.coneAngle else 0
+		local coneEdge    = if usesAngle then pl.coneEdge  else 0
+		local invConeEdge = if coneEdge > 0 then 1 / coneEdge else 1e30
+		-- Flashlight taper constants in squared-angle space (see FPRenderer's inlined form).
+		local fOuter  = coneAngle + coneEdge
+		local fOuter2 = fOuter * fOuter
+		local fInner2 = coneAngle * coneAngle
+		local fInvRim = if fOuter2 > fInner2 then 1 / (fOuter2 - fInner2) else 1e30
+
+		local stepX    = viewW / bufW
+		local stepY    = viewH / bufH
+		local stepXt   = stepX / tileSize        -- world step per buffer pixel, in tile units
+		local strideXt = stepXt * OV_STRIDE
+		local wx0      = (camX + 0.5 * stepX) / tileSize  -- world x of the row's first pixel center
+		local nB       = math.floor((bufW - 1) * INV_OV_STRIDE) + 2
+		local bScratch = self._floorBScratch
+
 		for by = 0, bufH - 1 do
-			local wy = (camY + (by + 0.5) * stepY) / tileSize
+			local wy  = (camY + (by + 0.5) * stepY) / tileSize
+			local dy  = wy - posY
+			local dy2 = dy * dy
 			local rowOff = by * bufW
-			for bx = 0, bufW - 1 do
-				local wx = (camX + (bx + 0.5) * stepX) / tileSize
-				local dx = wx - posX
-				local dy = wy - posY
-				local dist = math.sqrt(dx * dx + dy * dy)
-				local b = computeBrightness(playerX, playerY, wx, wy, dist, 0, facing, cfg, nil)
-				if emap then
-					-- Fog the emitter by player→point distance (same fog computeBrightness uses) so both
-					-- views render a torch identically. Remove `math.clamp(...) *` to un-fog top-down.
-					b = b + math.clamp(1 - dist / maxDist, 0, 1) * sampleEmitters(emap, wx, wy)
-					if b > 1 then b = 1 end
+
+			-- Phase 1: exact brightness at chunk boundaries.
+			local wx = wx0
+			for ci = 1, nB do
+				local dx   = wx - posX
+				local dist = math.sqrt(dx * dx + dy2)
+				local fog  = 1 - dist * invMaxDist
+				if fog < 0 then fog = 0 end
+				local b = ambient * fog
+				if plEnabled then
+					local falloff = 1 - dist * invRadius
+					if falloff < 0 then falloff = 0 end
+					falloff = falloff * falloff
+					if usesAngle and falloff > 0 and dist > 1e-9 then
+						local cosRel = (dx * fxv + dy * fyv) / dist
+						if cosRel > 1 then cosRel = 1 elseif cosRel < -1 then cosRel = -1 end
+						local rel = math.acos(cosRel)
+						if coneMode then
+							if rel <= coneAngle then
+								-- full contribution
+							elseif rel <= fOuter then
+								falloff *= 1 - (rel - coneAngle) * invConeEdge
+							else
+								falloff = 0
+							end
+						else
+							local t = (fOuter2 - rel * rel) * fInvRim
+							if t > 1 then t = 1 elseif t < 0 then t = 0 end
+							falloff *= t
+						end
+					end
+					b += falloff * plIntensity
 				end
-				local off = (rowOff + bx) * 4
-				buffer.writeu8(buf, off,     0)
-				buffer.writeu8(buf, off + 1, 0)
-				buffer.writeu8(buf, off + 2, 0)
-				buffer.writeu8(buf, off + 3, math.floor((1 - b) * 255 + 0.5))
+				if emap or dyn then
+					local e = if emap then sampleEmitters(emap, wx, wy) else 0
+					if dyn then
+						for _, dm in ipairs(dyn) do
+							e += emitterContrib(
+								dm.ex, dm.ey, wx, wy,
+								dm.radius, dm.intensity, dm.mode, dm.facing, dm.coneAngle, dm.coneEdge
+							)
+						end
+					end
+					b += fog * e
+				end
+				if b > 1 then b = 1 end
+				bScratch[ci] = b
+				wx += strideXt
+			end
+
+			-- Phase 2: lerp brightness across chunks and write the darkness alpha. RGB stays 0;
+			-- alpha is the high byte of the little-endian RGBA u32, so one writeu32 replaces
+			-- four writeu8 calls.
+			local ci2    = 1
+			local bCur   = bScratch[1]
+			local bStep  = (bScratch[2] - bCur) * INV_OV_STRIDE
+			local bCount = OV_STRIDE
+			for bx = 0, bufW - 1 do
+				if bCount == 0 then
+					ci2 += 1
+					bCur   = bScratch[ci2]
+					bStep  = (bScratch[ci2 + 1] - bCur) * INV_OV_STRIDE
+					bCount = OV_STRIDE
+				end
+				buffer.writeu32(buf, (rowOff + bx) * 4, (255 - math.floor(bCur * 255 + 0.5)) * 16777216)
+				bCur += bStep
+				bCount -= 1
 			end
 		end
+		Profiler.Begin("2d.overlay.commit")
 		self._floorImg:WritePixelsBuffer(Vector2.new(0, 0), Vector2.new(bufW, bufH), buf)
+		Profiler.End("2d.overlay.commit")
 	end
 end
 
