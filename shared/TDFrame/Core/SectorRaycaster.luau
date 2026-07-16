@@ -45,6 +45,11 @@ local T_EPS = 1e-3
 -- segments that meet there.
 local S_EPS = 1e-4
 
+-- Portal-event capacity per column for CastColumns. A ray crossing 16 sectors
+-- before hitting a wall is already extreme authoring; overflow degrades to an
+-- open (fog) ending, never an error.
+local MAX_EV = 16
+
 function SectorRaycaster:RebuildRays(numCols, fov)
 	local halfFov = fov / 2
 	local rayDirs = table.create(numCols)
@@ -63,6 +68,28 @@ function SectorRaycaster:RebuildRays(numCols, fov)
 	self._cosRel  = cosRel
 	self._numCols = numCols
 	self._fov     = fov
+
+	-- Reusable per-frame event storage for CastColumns (phase 2b): flat parallel
+	-- arrays, column col's events at indices (col-1)*MAX_EV + 1 .. + count[col].
+	-- Preallocated once per RebuildRays so casting allocates nothing per frame.
+	local n = numCols * MAX_EV
+	self._ev = {
+		n     = numCols,
+		maxEv = MAX_EV,
+		count = table.create(numCols, 0),
+		-- Sector the column's ray ended in WITHOUT hitting a solid wall (range/
+		-- overflow cap): the renderer extends that sector's flats to the fog
+		-- limit. 0 = the column was closed by a solid wall (or started in void).
+		final = table.create(numCols, 0),
+		d     = table.create(n, 0),  -- perpendicular distance, tile units
+		line  = table.create(n, 0),  -- linedef index
+		u     = table.create(n, 0),  -- texture U (see Cast's slice contract)
+		from  = table.create(n, 0),  -- sector the ray was in before this crossing
+		to    = table.create(n, 0),  -- sector beyond the portal; 0 = solid wall
+		sd    = table.create(n, 0),  -- sidedef index FACING the ray (textures)
+		wx    = table.create(n, 0),  -- hit point, tile units (lighting/emitters)
+		wy    = table.create(n, 0),
+	}
 end
 
 function SectorRaycaster.new(sectorMap, numCols, fov)
@@ -207,6 +234,132 @@ function SectorRaycaster:Cast(px, py, angle, maxDist)
 		}
 	end
 	return slices
+end
+
+-- Casts one ray per column recording EVERY crossing (phase 2b): each two-sided
+-- linedef the ray passes becomes a portal event, the closing one-sided linedef a
+-- solid event (to = 0). FPRenderer:RenderSectorView walks these front-to-back
+-- with a clip window to draw steps and per-sector flats. Fills and returns the
+-- reusable event storage allocated by RebuildRays — nothing is allocated here.
+-- The march core mirrors marchRay above; keep the two in sync.
+function SectorRaycaster:CastColumns(px, py, angle, maxDist)
+	local map = self._map
+	local ev  = self._ev
+	local numCols = self._numCols
+	local maxEv   = ev.maxEv
+	local counts, finals = ev.count, ev.final
+	local evD, evLine, evU = ev.d, ev.line, ev.u
+	local evFrom, evTo, evSd = ev.from, ev.to, ev.sd
+	local evWx, evWy = ev.wx, ev.wy
+	local maxDistPx = maxDist * TILE_SIZE
+
+	local cosA = math.cos(angle)
+	local sinA = math.sin(angle)
+
+	local start = map:GetSectorAt(px, py)
+	if not start then
+		for col = 1, numCols do
+			counts[col] = 0
+			finals[col] = 0
+		end
+		return ev
+	end
+
+	local lines    = map.lines
+	local sectors  = map.sectors
+	local sidedefs = map.sidedefs
+	local rayDirs  = self._rayDirs
+	local cosRel   = self._cosRel
+
+	for col = 1, numCols do
+		local rd  = rayDirs[col]
+		local rdx = rd.dx * cosA - rd.dy * sinA
+		local rdy = rd.dx * sinA + rd.dy * cosA
+		local base = (col - 1) * maxEv
+		local n    = 0
+		local cur  = start
+		local tMin = 0
+		local final = 0
+
+		while true do
+			-- Nearest forward boundary crossing of the current sector (see
+			-- marchRay for the intersection math rationale).
+			local bestT, bestS, bestLine = math.huge, 0, nil
+			for _, li in ipairs(sectors[cur].lines) do
+				local L = lines[li]
+				local denom = rdx * L.dy - rdy * L.dx
+				if denom > -1e-9 and denom < 1e-9 then
+					continue
+				end
+				local qx = L.x1 - px
+				local qy = L.y1 - py
+				local invDenom = 1 / denom
+				local t = (qx * L.dy - qy * L.dx) * invDenom
+				if t <= tMin + T_EPS or t >= bestT then
+					continue
+				end
+				local s = (qx * rdy - qy * rdx) * invDenom
+				if s >= -S_EPS and s <= 1 + S_EPS then
+					bestT, bestS, bestLine = t, s, li
+				end
+			end
+
+			if not bestLine or bestT > maxDistPx then
+				final = cur  -- open ending: flats run out to the fog limit
+				break
+			end
+
+			local L = lines[bestLine]
+			-- Facing sidedef (its textures apply) + the sector beyond.
+			local sdIdx = L.front
+			local nxt = 0
+			if L.twoSided then
+				local fs = sidedefs[L.front].sector
+				local bs = sidedefs[L.back].sector
+				if cur == fs then
+					nxt = bs
+				elseif cur == bs then
+					nxt = fs
+					sdIdx = L.back
+				else
+					-- Float-drift fallback: n points into the front sector, so a
+					-- ray moving against it is leaving front for back.
+					if (rdx * L.nx + rdy * L.ny) < 0 then
+						nxt = bs
+					else
+						nxt = fs
+						sdIdx = L.back
+					end
+				end
+			end
+
+			n += 1
+			local i  = base + n
+			local sd = sidedefs[sdIdx]
+			evD[i]    = math.clamp(bestT * cosRel[col] / TILE_SIZE, 0.001, maxDist)
+			evLine[i] = bestLine
+			evU[i]    = bestS * L.len / TILE_SIZE + (sd.offsetU or 0)
+			evFrom[i] = cur
+			evTo[i]   = nxt
+			evSd[i]   = sdIdx
+			evWx[i]   = (px + rdx * bestT) / TILE_SIZE
+			evWy[i]   = (py + rdy * bestT) / TILE_SIZE
+
+			if nxt == 0 then
+				break  -- solid wall closes the column (final stays 0)
+			end
+			if n >= maxEv then
+				final = nxt  -- overflow: render the rest as the far sector's flats
+				break
+			end
+			cur  = nxt
+			tMin = bestT
+		end
+
+		counts[col] = n
+		finals[col] = final
+	end
+	return ev
 end
 
 return SectorRaycaster

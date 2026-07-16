@@ -266,6 +266,19 @@ function FPRenderer.new(canvas, roomData)
 	self._pwPacked         = false -- true once RenderWalls has packed the current frame's packet
 	self._wallTexIdx       = nil  -- texId -> wall texture packet index (parallel walls)
 	self._spriteTexIdx     = nil  -- assetId -> sprite texture packet index (parallel walls)
+	-- Sector engine (RenderSectorView): its own canvas/buffer above the tile
+	-- layers, plus the per-map scene and per-column scratch. All created lazily
+	-- by _ensureSectorTarget / SetSectorMap; nil while in tile mode.
+	self._sectorMode       = false
+	self._sectorScene      = nil
+	self._sectorCanvas     = nil
+	self._sectorEditImg    = nil
+	self._sectorBuffer     = nil
+	self._sectorW          = 0
+	self._secRayLen        = nil
+	self._secConeTerm      = nil
+	self._secRelH2         = nil
+	self._secRelV2         = nil
 	return self
 end
 
@@ -1888,6 +1901,472 @@ function FPRenderer:RenderSprites(spriteStates, px, py, angle, fov, pitchOffset)
 		Vector2.new(0, 0), Vector2.new(wallW, wallH), outBuf
 	)
 	Profiler.End("fp.sprites.commit")
+end
+
+-- ============================================================
+-- Sector engine: unified column pass (phase 2b)
+-- ============================================================
+-- RenderSectorView composes the whole first-person frame for a sector map in ONE
+-- per-column pass. Each column walks its ray's portal events front to back
+-- keeping a [cTop, cBot] clip window: the current sector's ceiling/floor flats
+-- fill the window down/up to the projected plane edges, upper/lower step
+-- textures draw where the neighbor sector's ceiling/floor cuts into the opening,
+-- and a solid wall closes the column. Every pixel is written exactly once — the
+-- zero-overdraw property that makes variable heights affordable — which is why
+-- this pass replaces BOTH RenderWalls and RenderSurfaces in sector mode.
+--
+-- Draws into its own opaque-black-backed canvas layered above the tile-engine
+-- canvases and worker strips (so stale tile content stays hidden without
+-- touching the parallel managers). Single-threaded; the column-strip worker
+-- port is phase 4.
+
+-- Shows/hides the sector canvas. The tile-engine canvases/strips underneath are
+-- left alone — the sector canvas's opaque background covers them while visible.
+function FPRenderer:SetSectorMode(on: boolean)
+	self._sectorMode = on
+	if self._sectorCanvas then
+		self._sectorCanvas.Visible = on
+	end
+end
+
+-- Builds the compact per-sector scene the column composer reads: heights in
+-- TILE units (all projection math is tile-based, matching ray distances) plus
+-- flat texture ids and the per-sector light override. Call on map enter/switch.
+function FPRenderer:SetSectorMap(map)
+	local sectors = table.create(#map.sectors)
+	for i, s in ipairs(map.sectors) do
+		sectors[i] = {
+			fz       = s.floorZ / TILE_SIZE,
+			cz       = s.ceilZ / TILE_SIZE,
+			floorTex = s.floorTex,
+			ceilTex  = s.ceilTex,
+			light    = s.light,
+		}
+	end
+	self._sectorScene = { map = map, sectors = sectors }
+end
+
+-- Lazily (re)creates the sector render target at the current wall width; also
+-- handles SetQuality resizes (called every RenderSectorView, no-ops on match).
+function FPRenderer:_ensureSectorTarget()
+	local w = self._wallW
+	if self._sectorEditImg and self._sectorW == w then return end
+	local AssetService = game:GetService("AssetService")
+	if self._sectorEditImg then
+		self._sectorEditImg:Destroy()
+	end
+	self._sectorEditImg = AssetService:CreateEditableImage({ Size = Vector2.new(w, WALL_H) })
+	if not self._sectorCanvas then
+		local label = Instance.new("ImageLabel")
+		label.Name = "SectorCanvas"
+		label.Size = UDim2.fromScale(1, 1)
+		-- Opaque black backing: void columns and the fog limit read as black,
+		-- and whatever the tile-mode canvases/strips last showed stays covered.
+		label.BackgroundColor3       = Color3.new(0, 0, 0)
+		label.BackgroundTransparency = 0
+		label.ScaleType              = Enum.ScaleType.Stretch
+		label.ZIndex                 = 35  -- above surfaces (31) and walls (33)
+		label.Visible                = self._sectorMode == true
+		label.Parent                 = self._container
+		self._sectorCanvas = label
+	end
+	self._sectorCanvas.ImageContent = Content.fromObject(self._sectorEditImg)
+	self._sectorBuffer = buffer.create(w * WALL_H * 4)
+	self._sectorW      = w
+	-- Per-column lighting scratch (secant, cone taper, squared horizontal angle)
+	-- and the per-row squared vertical angle for the flashlight's round beam.
+	self._secRayLen   = table.create(w, 1)
+	self._secConeTerm = table.create(w, 1)
+	self._secRelH2    = table.create(w, 0)
+	self._secRelV2    = table.create(WALL_H, 0)
+end
+
+-- ev: the event storage CastColumns returned. px/py world px; eyeZ in TILE
+-- units (the camera's absolute height, NOT an offset); pitchOffset in canvas px.
+function FPRenderer:RenderSectorView(ev, px, py, eyeZ, angle, fov, pitchOffset)
+	local scene = self._sectorScene
+	if not scene then return end
+	self:_ensureSectorTarget()
+
+	local wallW  = self._sectorW
+	local wallH  = WALL_H
+	local outBuf = self._sectorBuffer
+	local map      = scene.map
+	local sectors  = scene.sectors
+	local lines    = map.lines
+	local sidedefs = map.sidedefs
+	local cache    = self._wallTexCache
+
+	local posX = px / TILE_SIZE
+	local posY = py / TILE_SIZE
+
+	-- Resolved lighting config (mirrors RenderWalls; sector maps carry no room
+	-- lighting table, so only the global config applies).
+	local baseCfg = self._lightingConfig or {}
+	local cfg = {
+		ambientLight = baseCfg.ambientLight or 1.0,
+		playerLight  = baseCfg.playerLight,
+	}
+	local disabled = baseCfg.enabled == false
+	if disabled then
+		cfg.ambientLight, cfg.playerLight, cfg.enabled = 1.0, nil, false
+	end
+	local emap       = if disabled then nil else self._emitterMap
+	local ambientCfg = cfg.ambientLight or 1.0
+	local invMaxDist = 1 / MAX_DIST
+
+	local po        = pitchOffset or 0
+	local horizonPx = wallH / 2 - po * (wallH / CANVAS_H)
+	-- Projection: screenY = horizonPx + (eyeZ - z) * zScale / d, z in tiles.
+	-- zScale = wallH reproduces the tile engine exactly (a 1-tile wall at d=1
+	-- spans the full buffer height).
+	local zScale = wallH
+
+	-- Camera basis for flat world mapping: the ray through column col is
+	-- dir + plane * camX(col), whose length is sec(view-relative angle) — so
+	-- worldPos = pos + rayCol * perpDistance, same convention as RenderSurfaces.
+	local dirX = math.cos(angle)
+	local dirY = math.sin(angle)
+	local planeScale = math.tan(fov * 0.5)
+	local planeX = -dirY * planeScale
+	local planeY =  dirX * planeScale
+
+	-- Player-light mode setup; mirrors RenderWalls/RenderSurfaces.
+	local pl          = cfg.playerLight
+	local plEnabled   = (pl and pl.enabled) == true
+	local coneMode    = plEnabled and pl.mode == "cone"
+	local flashMode   = plEnabled and pl.mode == "flashlight"
+	local plIntensity = if plEnabled then pl.intensity  else 0
+	local invRadius   = if plEnabled then 1 / pl.radius else 0
+	local coneAngle   = if (coneMode or flashMode) then pl.coneAngle else 0
+	local coneEdge    = if (coneMode or flashMode) then pl.coneEdge  else 0
+	local fOuter  = coneAngle + coneEdge
+	local fOuter2 = fOuter * fOuter
+	local fInner2 = coneAngle * coneAngle
+	local fInvRim = if fOuter2 > fInner2 then 1 / (fOuter2 - fInner2) else 1e30
+
+	local rayLen   = self._secRayLen
+	local coneTerm = self._secConeTerm
+	local relH2    = self._secRelH2
+	for col = 1, wallW do
+		local camX = 2 * (col - 1) / wallW - 1
+		local tanT = camX * planeScale
+		rayLen[col] = math.sqrt(1 + tanT * tanT)
+		if coneMode then
+			local absRel = math.abs(math.atan(tanT))
+			coneTerm[col] = if absRel <= coneAngle then 1
+				elseif absRel <= fOuter then 1 - (absRel - coneAngle) / coneEdge
+				else 0
+		elseif flashMode then
+			local a = math.atan(tanT)
+			relH2[col] = a * a
+			coneTerm[col] = 1
+		else
+			coneTerm[col] = 1
+		end
+	end
+	local relV2 = self._secRelV2
+	if flashMode then
+		local coneAspect = pl.coneAspect or 1.0
+		local vScale     = (fov * 0.5) * SCREEN_ASPECT / coneAspect
+		local invHalfH   = 1 / (wallH * 0.5)
+		local coneFollow = pl.coneFollow or 1.0
+		local vCenter    = horizonPx + coneFollow * (wallH * 0.5 - horizonPx)
+		for row = 1, wallH do
+			local rv = (row - vCenter) * invHalfH * vScale
+			relV2[row] = rv * rv
+		end
+	end
+
+	buffer.fill(outBuf, 0, 0, wallW * wallH * 4)
+	local dstStep = wallW * 4
+
+	-- Exact flat-span brightness at one row (called per EM_STRIDE chunk boundary,
+	-- never per pixel). rl = rayLen[col]; angConst = coneTerm[col] (radial/cone);
+	-- rh2 = relH2[col] (flashlight); rdxP/rdyP = the column's plane ray.
+	local function flatBrightness(y, hK, amb, rl, angConst, rh2, rdxP, rdyP)
+		local dist = hK / (y - horizonPx)
+		if dist > 64 then dist = 64 end
+		if disabled then
+			local b = (MAX_DIST - dist) / FAR_FADE
+			return if b > 1 then 1 elseif b < 0 then 0 else b
+		end
+		local fog = 1 - dist * invMaxDist
+		if fog < 0 then fog = 0 end
+		local b = amb * fog
+		if plEnabled then
+			local f = 1 - dist * rl * invRadius
+			if f < 0 then f = 0 end
+			f = f * f
+			local ang
+			if flashMode then
+				local t = (fOuter2 - rh2 - relV2[y]) * fInvRim
+				ang = if t > 1 then 1 elseif t < 0 then 0 else t
+			else
+				ang = angConst
+			end
+			b += f * ang * plIntensity
+		end
+		if emap then
+			b += fog * sampleEmitters(emap, posX + rdxP * dist, posY + rdyP * dist)
+		end
+		return if b > 1 then 1 else b
+	end
+
+	-- One floor/ceiling span down a column: rows y0..y1 of the plane at planeZ
+	-- (tiles). Row distance = hK / (y - horizon); UV = pos + planeRay * dist
+	-- (one repeat per tile, like the tile surface pass). Brightness is exact at
+	-- EM_STRIDE boundaries and lerped between.
+	local function drawFlatSpan(col, texId, planeZ, amb, y0, y1, rdxP, rdyP, rl, angConst, rh2)
+		if y1 < y0 or not texId then return end
+		local texData = cache[texId]
+		if not texData then return end  -- async load pending: stays black
+		local hK = (eyeZ - planeZ) * zScale
+		-- Trim to rows where dist is positive and inside the 64-tile guard:
+		-- dist = hK/(y - h) > 0 needs (y - h) to match hK's sign; |y - h| >=
+		-- |hK|/64 bounds dist. Off-side spans happen when noclip puts the eye
+		-- past the plane — the plane has no visible face there, so black.
+		if hK > 0 then
+			local yMin = math.ceil(horizonPx + hK / 64)
+			if yMin > y0 then y0 = yMin end
+		elseif hK < 0 then
+			local yMax = math.floor(horizonPx + hK / 64)
+			if yMax < y1 then y1 = yMax end
+		else
+			return
+		end
+		if y1 < y0 then return end
+
+		local lut  = texData.lut
+		local texW = texData.w
+		local texH = texData.h
+		local stride = texW * texH * 4
+		local dstOff = ((y0 - 1) * wallW + (col - 1)) * 4
+
+		local bCur = flatBrightness(y0, hK, amb, rl, angConst, rh2, rdxP, rdyP)
+		local bStep, bCount = 0, 0
+		for y = y0, y1 do
+			if bCount == 0 then
+				local nr = y + EM_STRIDE
+				if nr > y1 then nr = y1 end
+				if nr > y then
+					local bN = flatBrightness(nr, hK, amb, rl, angConst, rh2, rdxP, rdyP)
+					bStep  = (bN - bCur) / (nr - y)
+					bCount = nr - y
+				else
+					bStep, bCount = 0, 1
+				end
+			end
+			local dist = hK / (y - horizonPx)
+			if dist > 64 then dist = 64 end
+			local tx = math.floor((posX + rdxP * dist) * texW) % texW
+			local ty = math.floor((posY + rdyP * dist) * texH) % texH
+			local srcOff = stride * math.floor(bCur * LUT_MAX + 0.5) + (ty * texW + tx) * 4
+			buffer.writeu32(outBuf, dstOff, buffer.readu32(lut, srcOff))
+			dstOff += dstStep
+			bCur += bStep
+			bCount -= 1
+		end
+	end
+
+	-- One wall band (mid, upper, or lower) at rows r0..r1, texture-pegged to the
+	-- band's unclipped top yTopF (v = 0 there, one repeat per tile of height).
+	-- bA/plPart are the event's brightness base and beam magnitude; the run-
+	-- length LUT loop mirrors RenderWalls.
+	local function drawBand(col, texId, u, d, yTopF, r0, r1, bA, plPart, relH2A)
+		if r1 < r0 then return end
+		local dstOff = ((r0 - 1) * wallW + (col - 1)) * 4
+		local texData = if texId then cache[texId] else nil
+		if not texData then
+			-- Untextured / still loading: fog-grey band (tile-engine fallback).
+			for row = r0, r1 do
+				local bb = bA
+				if flashMode then
+					local t = (relH2A - relV2[row]) * fInvRim
+					if t > 1 then t = 1 elseif t < 0 then t = 0 end
+					bb = bA + plPart * t
+					if bb > 1 then bb = 1 end
+				end
+				local g = math.floor(bb * 140)
+				buffer.writeu32(outBuf, dstOff, g + g * 256 + g * 65536 + 4278190080)
+				dstOff += dstStep
+			end
+			return
+		end
+
+		local texLUT = texData.lut
+		local texW   = texData.w
+		local texH   = texData.h
+		local levelStride = texW * texH * 4
+		local texX   = math.floor(u * texW) % texW
+		local tyStep = texH * d / zScale
+		local ty     = (r0 - yTopF) * tyStep
+
+		local lvlOff = 0
+		local bCur, bStep, bCount = 0, 0, math.huge
+		if flashMode then
+			local t0 = (relH2A - relV2[r0]) * fInvRim
+			if t0 > 1 then t0 = 1 elseif t0 < 0 then t0 = 0 end
+			bCur = bA + plPart * t0
+			if bCur > 1 then bCur = 1 end
+			bCount = 0
+		else
+			lvlOff = levelStride * math.floor(bA * LUT_MAX + 0.5)
+		end
+
+		local row = r0
+		while row <= r1 do
+			if bCount == 0 then
+				local nr = row + EM_STRIDE
+				if nr > r1 then nr = r1 end
+				local t = (relH2A - relV2[nr]) * fInvRim
+				if t > 1 then t = 1 elseif t < 0 then t = 0 end
+				local bNext = bA + plPart * t
+				if bNext > 1 then bNext = 1 end
+				if nr > row then
+					bStep  = (bNext - bCur) / (nr - row)
+					bCount = nr - row
+				else
+					bStep, bCount = 0, 1
+				end
+			end
+			if flashMode then
+				lvlOff = levelStride * math.floor(bCur * LUT_MAX + 0.5)
+			end
+			local tyF  = math.floor(ty)
+			local texY = tyF % texH
+			local run = math.ceil((tyF + 1 - ty) / tyStep)
+			local rem = r1 - row + 1
+			if run > rem then run = rem end
+			if run > bCount then run = bCount end
+			local val = buffer.readu32(texLUT, lvlOff + (texY * texW + texX) * 4)
+			for _ = 1, run do
+				buffer.writeu32(outBuf, dstOff, val)
+				dstOff += dstStep
+			end
+			ty += tyStep * run
+			row += run
+			bCur += bStep * run
+			bCount -= run
+		end
+	end
+
+	local counts, finals = ev.count, ev.final
+	local maxEv = ev.maxEv
+	local evD, evU = ev.d, ev.u
+	local evFrom, evTo, evSd = ev.from, ev.to, ev.sd
+	local evLine = ev.line
+	local evWx, evWy = ev.wx, ev.wy
+
+	for col = 1, math.min(ev.n, wallW) do
+		local cTop, cBot = 1, wallH
+		local cnt  = counts[col]
+		local base = (col - 1) * maxEv
+		local camX = 2 * (col - 1) / wallW - 1
+		local rdxP = dirX + planeX * camX
+		local rdyP = dirY + planeY * camX
+		local rl       = rayLen[col]
+		local angConst = coneTerm[col]
+		local rh2      = relH2[col]
+		local relH2A   = fOuter2 - rh2
+
+		for e = 1, cnt do
+			if cTop > cBot then break end
+			local i = base + e
+			local d = evD[i]
+			local S = sectors[evFrom[i]]
+			local invD   = zScale / d
+			local yC     = horizonPx + (eyeZ - S.cz) * invD
+			local yF     = horizonPx + (eyeZ - S.fz) * invD
+			local wCeil  = math.floor(yC)
+			local wFloor = math.floor(yF)
+			local amb    = S.light or ambientCfg
+
+			-- Flats of the sector the ray crossed to reach this event: ceiling
+			-- from the window top down to the projected ceiling edge, floor from
+			-- the projected floor edge down to the window bottom.
+			drawFlatSpan(col, S.ceilTex, S.cz, amb, cTop, math.min(cBot, wCeil - 1),
+				rdxP, rdyP, rl, angConst, rh2)
+			drawFlatSpan(col, S.floorTex, S.fz, amb, math.max(cTop, wFloor + 1), cBot,
+				rdxP, rdyP, rl, angConst, rh2)
+
+			-- Event lighting, shared by this event's mid/upper/lower bands.
+			-- Mirrors RenderWalls: fogged ambient (sector light override wins),
+			-- side shade from the wall normal, additive fogged emitter light.
+			local L = lines[evLine[i]]
+			local side = if L.ny * L.ny > L.nx * L.nx then 1 else 0
+			local wxE, wyE = evWx[i], evWy[i]
+			local emitterAdd = if emap
+				then sampleEmitters(emap, wxE, wyE) * math.clamp(1 - d * invMaxDist, 0, 1)
+				else 0
+			local bA, plPart
+			if flashMode then
+				local fogF  = math.clamp(1 - d * invMaxDist, 0, 1)
+				local shade = if side == 1 then SIDE_DARK else 1.0
+				bA = (S.light or ambientCfg) * fogF * shade + emitterAdd
+				local dx = wxE - posX
+				local dy = wyE - posY
+				local falloff = 1 - math.sqrt(dx * dx + dy * dy) * invRadius
+				if falloff < 0 then falloff = 0 end
+				plPart = falloff * falloff * plIntensity
+			else
+				bA = computeBrightness(px, py, wxE, wyE, d, side, angle, cfg, S.light) + emitterAdd
+				if bA > 1 then bA = 1 end
+				plPart = 0
+			end
+
+			local sd = sidedefs[evSd[i]]
+			local toIdx = evTo[i]
+			if toIdx == 0 then
+				-- Solid wall: mid texture fills the remaining window; done.
+				drawBand(col, sd.midTex, evU[i], d, yC,
+					math.max(cTop, wCeil), math.min(cBot, wFloor), bA, plPart, relH2A)
+				cTop = cBot + 1
+				break
+			end
+
+			-- Portal: upper step where the neighbor's ceiling is lower, lower
+			-- step where its floor is higher; the clip window narrows to the
+			-- visible opening either way.
+			local T = sectors[toIdx]
+			if T.cz < S.cz then
+				local yCT = horizonPx + (eyeZ - T.cz) * invD
+				local uBot = math.floor(yCT)
+				drawBand(col, sd.upperTex, evU[i], d, yC,
+					math.max(cTop, wCeil), math.min(cBot, uBot), bA, plPart, relH2A)
+				if uBot + 1 > cTop then cTop = uBot + 1 end
+			elseif wCeil > cTop then
+				cTop = wCeil
+			end
+			if T.fz > S.fz then
+				local yFT = horizonPx + (eyeZ - T.fz) * invD
+				local lTop = math.floor(yFT)
+				drawBand(col, sd.lowerTex, evU[i], d, yFT,
+					math.max(cTop, lTop), math.min(cBot, wFloor), bA, plPart, relH2A)
+				if lTop - 1 < cBot then cBot = lTop - 1 end
+			elseif wFloor < cBot then
+				cBot = wFloor
+			end
+		end
+
+		-- Open ending (range/overflow cap): the final sector's flats run out to
+		-- the fog limit; rows at the horizon clamp to fog-black inside the span
+		-- drawer, and the horizon row itself stays background-black.
+		local fin = finals[col]
+		if fin > 0 and cTop <= cBot then
+			local S = sectors[fin]
+			local amb = S.light or ambientCfg
+			local hRow = math.floor(horizonPx)
+			drawFlatSpan(col, S.ceilTex, S.cz, amb, cTop, math.min(cBot, hRow - 1),
+				rdxP, rdyP, rl, angConst, rh2)
+			drawFlatSpan(col, S.floorTex, S.fz, amb, math.max(cTop, hRow + 1), cBot,
+				rdxP, rdyP, rl, angConst, rh2)
+		end
+	end
+
+	Profiler.Begin("fp.sector.commit")
+	self._sectorEditImg:WritePixelsBuffer(Vector2.new(0, 0), Vector2.new(wallW, wallH), outBuf)
+	Profiler.End("fp.sector.commit")
 end
 
 function FPRenderer:Show() self._container.Visible = true  end

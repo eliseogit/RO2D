@@ -697,6 +697,8 @@ function GameManager.Init()
 		nil
 	)
 	local sectorFpMapIndex = 1
+	local sectorFpEyeZ = 0.5  -- camera height in TILE units; reset per map, flown with Space/Shift
+	local SECTOR_EYE_PX = 8   -- eye height above the floor (px); 8 = the tile engine's implied mid-wall eye
 	-- Which world's textures the FP renderer currently holds ("room" or a sector
 	-- map name). The FP texture caches are singletons, so switching between the
 	-- tile room and a sector map swaps them (async — brief grey fog while loading).
@@ -704,10 +706,18 @@ function GameManager.Init()
 
 	local function enterSectorFpMap(map)
 		sectorRaycaster:SetMap(map)
-		sectorFpController:SetPosition(map.data.spawnX or 0, map.data.spawnY or 0)
+		fpRenderer:SetSectorMap(map)
+		local sx = map.data.spawnX or 0
+		local sy = map.data.spawnY or 0
+		sectorFpController:SetPosition(sx, sy)
 		sectorFpController:SetAngle(map.data.spawnAngle or 0)
+		local floorZ = map:GetHeightsAt(sx, sy)
+		sectorFpEyeZ = ((floorZ or 0) + SECTOR_EYE_PX) / 16
 		if fpTexSource ~= map.name then
 			fpTexSource = map.name
+			-- Collect every unique texture the map references — wall sidedefs AND
+			-- per-sector flats; the unified column pass shades flats through the
+			-- same colormap-LUT cache as walls.
 			local ids, seen = {}, {}
 			local function collect(id)
 				if id and not seen[id] then
@@ -720,12 +730,12 @@ function GameManager.Init()
 				collect(sd.upperTex)
 				collect(sd.lowerTex)
 			end
-			-- Flat floor/ceiling (phase 2a): the surface pass still assumes one
-			-- global height pair, so it borrows the spawn sector's textures.
-			local spawnSec = map.sectors[map:GetSectorAt(map.data.spawnX or 0, map.data.spawnY or 0) or 1]
+			for _, s in ipairs(map.sectors) do
+				collect(s.floorTex)
+				collect(s.ceilTex)
+			end
 			task.spawn(function()
 				fpRenderer:InitWallTexturesFromIds(ids)
-				fpRenderer:InitSurfaceTexturesFromIds(spawnSec.floorTex, spawnSec.ceilTex)
 			end)
 		end
 		print("[TDFrame] sectorFP map: " .. map.name)
@@ -1226,19 +1236,22 @@ function GameManager.Init()
 		end,
 	})
 
-	-- Sector-engine FP dev mode: same renderer, sector slices instead of DDA
-	-- slices, noclip movement, no sprites/emitters. See the setup block above.
+	-- Sector-engine FP dev mode: the unified column pass (RenderSectorView)
+	-- replaces RenderWalls + RenderSurfaces entirely — walls, upper/lower steps,
+	-- and per-sector floor/ceiling heights in one zero-overdraw pass. Noclip
+	-- movement with vertical flight; no sprites/emitters yet.
 	stateMachine:Register("sectorFP", {
 		onEnter = function()
 			enterSectorFpMap(sectorTestMaps[sectorFpMapIndex])
 			-- The renderer must not resolve tile appearance or sample the tile
-			-- room's emitter lightmap while sector slices drive it.
+			-- room's emitter lightmap while the sector pass drives it.
 			fpRenderer:SetRoomData(nil)
 			fpRenderer:SetEmitters(nil)
 			fpRenderer:SetSpriteEmitters(nil, nil)
 			if parallelSurfaces then
 				parallelSurfaces:SetStaticEmitters(nil)
 			end
+			fpRenderer:SetSectorMode(true)
 			UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
 			fpRenderer:Show()
 			worldContainer.Visible = false
@@ -1247,6 +1260,7 @@ function GameManager.Init()
 		end,
 		onExit = function()
 			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+			fpRenderer:SetSectorMode(false)
 			fpRenderer:Hide()
 			worldContainer.Visible = true
 			objectRenderer:Show()
@@ -1261,24 +1275,22 @@ function GameManager.Init()
 			restoreRoomFpAssets()
 		end,
 		onUpdate = function(dt)
+			-- Vertical flight (noclip dev controls): Space up, LeftShift down.
+			local fly = 0
+			if UserInputService:IsKeyDown(Enum.KeyCode.Space) then fly += 1 end
+			if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then fly -= 1 end
+			sectorFpEyeZ += fly * 4 * dt  -- tiles/second
+
 			sectorFpController:Step(dt, inputHandler)
 			local px, py = sectorFpController:GetPosition()
 			local angle  = sectorFpController:GetAngle()
 			local pitch  = sectorFpController:GetPitchOffset()
 			Profiler.Begin("fp.cast")
-			local slices = sectorRaycaster:Cast(px, py, angle, FP_DIST)
+			local events = sectorRaycaster:CastColumns(px, py, angle, FP_DIST)
 			Profiler.End("fp.cast")
-			Profiler.Begin("fp.walls")
-			fpRenderer:RenderWalls(slices, pitch, px, py, angle, FP_FOV)
-			Profiler.End("fp.walls")
-			Profiler.Begin("fp.surfaces")
-			fpRenderer:RenderSurfaces(px, py, angle, FP_FOV, pitch)
-			Profiler.End("fp.surfaces")
-			-- No sprites in the test maps, but in parallel-walls mode this call
-			-- is what dispatches the packed wall columns to the strip workers.
-			Profiler.Begin("fp.sprites")
-			fpRenderer:RenderSprites({}, px, py, angle, FP_FOV, pitch)
-			Profiler.End("fp.sprites")
+			Profiler.Begin("fp.sector")
+			fpRenderer:RenderSectorView(events, px, py, sectorFpEyeZ, angle, FP_FOV, pitch)
+			Profiler.End("fp.sector")
 		end,
 	})
 

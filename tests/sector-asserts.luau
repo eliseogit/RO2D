@@ -137,6 +137,38 @@ local litMap = SectorMap.new(lit:Compile({ spawnX = 32, spawnY = 32 }))
 local r8 = castOne(litMap, 32, 32, 0, 20)
 check(r8.light == 0.25 and r8.texId == "t", "ray: sector light + wallTex reach the slice")
 
+-- ============================================================
+-- CastColumns (phase 2b): full portal event lists per column.
+-- ============================================================
+-- Step map, +X from spawn: portal into B at 8 tiles, portal into C at 24,
+-- solid east wall of C at 40.
+local rcs = SectorRaycaster.new(step, 1, math.rad(1))
+local ev = rcs:CastColumns(160, 160, 0, 100)
+check(ev.count[1] == 3, "events: step +X yields 3 events")
+check(ev.from[1] == 1 and ev.from[2] == 2 and ev.from[3] == 3, "events: from-sector chain 1,2,3")
+check(ev.to[1] == 2 and ev.to[2] == 3 and ev.to[3] == 0, "events: portal, portal, solid")
+check(math.abs(ev.d[1] - 8) < 0.01 and math.abs(ev.d[2] - 24) < 0.01
+	and math.abs(ev.d[3] - 40) < 0.01, "events: crossing distances 8, 24, 40")
+check(ev.final[1] == 0, "events: column closed by a solid wall")
+check(math.abs(ev.u[1] - 8) < 0.01, "events: portal u = 128 px from either endpoint / 16")
+
+-- Range-capped ray: only the first portal is within 12 tiles; the column stays
+-- open in sector 2 (renderer extends its flats to the fog limit).
+local ev2 = rcs:CastColumns(160, 160, 0, 12)
+check(ev2.count[1] == 1 and ev2.to[1] == 2, "events: range cap records only the first portal")
+check(ev2.final[1] == 2, "events: range-capped column stays open in sector 2")
+
+-- Gauntlet stair run, +X from spawn at y=96: hall -> 4 stair treads ->
+-- platform (5 portals), solid at the platform's east wall x=672 (36 tiles).
+local rcg = SectorRaycaster.new(g, 1, math.rad(1))
+local ev3 = rcg:CastColumns(96, 96, 0, 100)
+check(ev3.count[1] == 6 and ev3.to[6] == 0, "events: stair run = 5 portals + solid")
+check(ev3.from[6] == 6 and math.abs(ev3.d[6] - 36) < 0.01, "events: solid from platform at 36 tiles")
+
+-- Void start: no events, closed final.
+local ev4 = rcg:CastColumns(-100, -100, 0, 20)
+check(ev4.count[1] == 0 and ev4.final[1] == 0, "events: void start yields an empty closed column")
+
 if failed then
 	error("SECTOR SMOKE TESTS FAILED")
 end
