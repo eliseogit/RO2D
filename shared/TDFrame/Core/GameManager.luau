@@ -41,6 +41,14 @@ local ClientTD           = game:GetService("Players").LocalPlayer
 	:WaitForChild("PlayerScripts"):WaitForChild("Client"):WaitForChild("TDFrame")
 local PrivateState       = require(ClientTD.PrivateState)
 local DebugMinimap       = require(TDFrame.Core.DebugMinimap)
+-- Sector engine (phase 1): compiled test maps + the debug viewer that renders
+-- them. Compiling at boot makes SectorMap's validation errors loud on startup
+-- while the maps are still hand-authored against a renderer that can't show them.
+local SectorMap          = require(TDFrame.Core.SectorMap)
+local SectorMapViewer    = require(TDFrame.Core.SectorMapViewer)
+local SectorFlat         = require(TDFrame.World.SectorFlat)
+local SectorStep         = require(TDFrame.World.SectorStep)
+local SectorGauntlet     = require(TDFrame.World.SectorGauntlet)
 local MobileControls     = require(TDFrame.Core.MobileControls)
 local Multiplayer        = require(TDFrame.Config.Multiplayer)
 local PlayerAnimations   = require(TDFrame.Player.PlayerAnimations)
@@ -284,6 +292,26 @@ function GameManager.Init()
 	local spriteStates   = spriteManager:GetSpriteStates()
 	local objectRenderer = ObjectRenderer.new(worldContainer, Room01, spriteStates)
 	local debugMinimap   = DebugMinimap.new(canvas, Room01, TileTypes)
+
+	-- 3c. Sector test maps (phase 1). Each compiles through SectorMap.new, whose
+	-- validator errors on malformed geometry — pcall'd so a broken test map warns
+	-- loudly at boot instead of killing the client; it's simply skipped in the
+	-- viewer cycle until fixed.
+	local sectorViewer   = SectorMapViewer.new(canvas)
+	local sectorTestMaps = {}
+	for _, mapData in ipairs({ SectorFlat, SectorStep, SectorGauntlet }) do
+		local ok, result = pcall(SectorMap.new, mapData)
+		if ok then
+			sectorTestMaps[#sectorTestMaps + 1] = result
+			print(string.format(
+				"[TDFrame] sector map %s: %d sectors, %d linedefs, %d vertices",
+				result.name, #result.sectors, #result.lines, #result.vertices))
+		else
+			warn(string.format("[TDFrame] sector map %s failed validation: %s",
+				tostring(mapData.name), tostring(result)))
+		end
+	end
+	local sectorViewIndex = 0  -- 0 = viewer hidden; 1..#sectorTestMaps = shown map
 
 	-- 4. Player
 	local entity = PlayerEntity.new(worldContainer, Room01.spawnX, Room01.spawnY, Room01)
@@ -1175,6 +1203,19 @@ function GameManager.Init()
 			-- debug aid, so they are only meaningful in the top-down view.
 			if cur == "playing" then
 				objectRenderer:SetHitboxVisible(not objectRenderer:IsHitboxVisible())
+			end
+		elseif input.KeyCode == Enum.KeyCode.M then
+			-- M cycles the sector-map debug viewer through the compiled test maps
+			-- (phase 1 authoring aid), then back to hidden. Available wherever the
+			-- minimap is; the overlay covers the screen but doesn't pause the game.
+			if cur == "playing" or cur == "firstPerson" then
+				sectorViewIndex += 1
+				if sectorViewIndex > #sectorTestMaps then
+					sectorViewIndex = 0
+					sectorViewer:Hide()
+				else
+					sectorViewer:ShowMap(sectorTestMaps[sectorViewIndex])
+				end
 			end
 		end
 	end)

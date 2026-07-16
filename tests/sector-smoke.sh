@@ -1,0 +1,39 @@
+#!/bin/sh
+# Sector-engine smoke test: runs the pure-logic sector modules (SectorMapBuilder,
+# SectorMap, the three test maps) under the luau CLI with tiny Roblox-global shims,
+# then executes tests/sector-asserts.luau against them. No Studio needed.
+#
+# Requires the `luau` CLI (brew install luau). Run from anywhere:
+#   sh src/tests/sector-smoke.sh
+#
+# Map/module sources are inlined as function expressions with their
+# script-relative require lines stripped (the CLI has no Instance tree); the
+# harness's own locals stand in for the requires.
+set -e
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TD="$ROOT/shared/TDFrame"
+OUT="$(mktemp /tmp/sector-smoke.XXXXXX.luau)"
+trap 'rm -f "$OUT"' EXIT
+
+{
+	echo 'warn = function(...) print("[warn]", ...) end'
+	echo 'Rect = { new = function(x0, y0, x1, y1) return { Min = {X = x0, Y = y0}, Max = {X = x1, Y = y1} } end }'
+	echo 'local SectorMapBuilder = (function()'
+	grep -v '^--!' "$TD/Core/SectorMapBuilder.luau"
+	echo 'end)()'
+	echo 'local SectorMap = (function()'
+	grep -v '^--!' "$TD/Core/SectorMap.luau"
+	echo 'end)()'
+	echo 'local FlatData = (function()'
+	grep -v 'SectorMapBuilder = require' "$TD/World/SectorFlat.luau"
+	echo 'end)()'
+	echo 'local StepData = (function()'
+	grep -v 'SectorMapBuilder = require' "$TD/World/SectorStep.luau"
+	echo 'end)()'
+	echo 'local GauntletData = (function()'
+	grep -v 'SectorMapBuilder = require' "$TD/World/SectorGauntlet.luau"
+	echo 'end)()'
+	cat "$ROOT/tests/sector-asserts.luau"
+} > "$OUT"
+
+luau "$OUT"

@@ -1,0 +1,42 @@
+-- SectorStep: the minimal height-transition map — three rooms in a row with two
+-- floor steps (0 -> 8 -> 16 px) and one ceiling change (40 -> 56 at the last
+-- portal). This is the first map phase 2b should render: each portal exercises a
+-- lower step texture, and the last one an upper step as seen looking back from C.
+-- Step height 8 px (half a tile) is the intended auto-step size to tune around.
+--
+-- Authoring note: the shared boundaries are single full-height edges with
+-- IDENTICAL endpoints in both polygons — the welder's exact-pair requirement.
+local SectorMapBuilder = require(script.Parent.Parent.Core.SectorMapBuilder)
+
+local WALL_TEX  = "rbxassetid://92767799073559"
+local FLOOR_TEX = "rbxassetid://120460518749172"
+local CEIL_TEX  = "rbxassetid://92767799073559"
+
+local B = SectorMapBuilder.new("SectorStep")
+
+-- A: spawn room, lowest floor.
+B:Sector({
+	floorZ = 0, ceilZ = 40,
+	floorTex = FLOOR_TEX, ceilTex = CEIL_TEX, wallTex = WALL_TEX,
+	points = { {32, 32}, {288, 32}, {288, 288}, {32, 288} },
+})
+
+-- B: one step up.
+B:Sector({
+	floorZ = 8, ceilZ = 40,
+	floorTex = FLOOR_TEX, ceilTex = CEIL_TEX, wallTex = WALL_TEX,
+	points = { {288, 32}, {544, 32}, {544, 288}, {288, 288} },
+})
+
+-- C: another step up, taller ceiling (upper step visible looking back at B).
+B:Sector({
+	floorZ = 16, ceilZ = 56,
+	floorTex = FLOOR_TEX, ceilTex = CEIL_TEX, wallTex = WALL_TEX,
+	points = { {544, 32}, {800, 32}, {800, 288}, {544, 288} },
+})
+
+return B:Compile({
+	spawnX     = 160,
+	spawnY     = 160,
+	spawnAngle = 0,
+})
