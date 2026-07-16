@@ -24,6 +24,9 @@ trap 'rm -f "$OUT"' EXIT
 	echo 'local SectorMap = (function()'
 	grep -v '^--!' "$TD/Core/SectorMap.luau"
 	echo 'end)()'
+	echo 'local SectorRaycaster = (function()'
+	grep -v '^--!' "$TD/Core/SectorRaycaster.luau"
+	echo 'end)()'
 	echo 'local FlatData = (function()'
 	grep -v 'SectorMapBuilder = require' "$TD/World/SectorFlat.luau"
 	echo 'end)()'

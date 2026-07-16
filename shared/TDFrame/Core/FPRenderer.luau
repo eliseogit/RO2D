@@ -532,7 +532,10 @@ function FPRenderer:RenderWalls(slices, pitchOffset, px, py, angle, fov)
 				wallBot[col] = drawEnd
 			end
 
-			local hasRoomTile = self._roomData and slice.tileX and slice.tileX >= 0 and slice.tileY >= 0
+			-- Sector-engine slices (SectorRaycaster; texId ~= nil) carry their own
+			-- appearance and an exact lighting world point — no tile to look up.
+			local sectorTexId = slice.texId
+			local hasRoomTile = not sectorTexId and self._roomData and slice.tileX and slice.tileX >= 0 and slice.tileY >= 0
 			local appearance = nil
 			if hasRoomTile then
 				local cacheKey = slice.tileY * 10000 + slice.tileX
@@ -544,9 +547,9 @@ function FPRenderer:RenderWalls(slices, pitchOffset, px, py, angle, fov)
 					appearanceCache[cacheKey] = appearance
 				end
 			end
-			local tileAmbient = appearance and appearance.light
-			local wx = (slice.tileX or 0) + 0.5
-			local wy = (slice.tileY or 0) + 0.5
+			local tileAmbient = if sectorTexId then slice.light else appearance and appearance.light
+			local wx = if sectorTexId then slice.wx else (slice.tileX or 0) + 0.5
+			local wy = if sectorTexId then slice.wy else (slice.tileY or 0) + 0.5
 			local emitterAdd = if emap then sampleEmitters(emap, wx, wy) * math.clamp(1 - dist / MAX_DIST, 0, 1) else 0
 
 			local bA, plPart
@@ -572,8 +575,21 @@ function FPRenderer:RenderWalls(slices, pitchOffset, px, py, angle, fov)
 			-- Texture / solid-color / grey-fog resolution mirrors the draw loop's fallback
 			-- order. A cache entry without a packet index (texture loaded after the last
 			-- configure) falls back to solid color for the frames until the re-configure.
+			-- Sector slices have no solid-color appearance, so an unloaded (async init)
+			-- sector texture packs as grey fog until it lands in the cache.
 			local packed = false
-			if hasRoomTile then
+			if sectorTexId then
+				local texData = self._wallTexCache[sectorTexId]
+				local texIdx  = if texData and wallTexIdx then wallTexIdx[sectorTexId] else nil
+				if texData and texIdx then
+					buffer.writeu16(pb, off + 12, math.floor(u * texData.w) % texData.w)
+					buffer.writeu8(pb, off + 14, texIdx)
+					if wallTop and not texData.opaque then
+						wallTop[col] = math.huge
+					end
+					packed = true
+				end
+			elseif hasRoomTile then
 				local texId   = appearance.textures and appearance.textures.face
 				local texData = if texId then self._wallTexCache[texId] else nil
 				local texIdx  = if texData and wallTexIdx then wallTexIdx[texId] else nil
@@ -654,7 +670,10 @@ function FPRenderer:RenderWalls(slices, pitchOffset, px, py, angle, fov)
 
 		-- Resolve wall appearance for this column first so the per-tile ambient override
 		-- (appearance.light) can feed the brightness computation below.
-		local hasRoomTile = self._roomData and slice.tileX and slice.tileX >= 0 and slice.tileY >= 0
+		-- Sector-engine slices (SectorRaycaster; texId ~= nil) carry their own
+		-- appearance and an exact lighting world point — no tile to look up.
+		local sectorTexId = slice.texId
+		local hasRoomTile = not sectorTexId and self._roomData and slice.tileX and slice.tileX >= 0 and slice.tileY >= 0
 		local appearance = nil
 		if hasRoomTile then
 			local cacheKey = slice.tileY * 10000 + slice.tileX
@@ -670,9 +689,9 @@ function FPRenderer:RenderWalls(slices, pitchOffset, px, py, angle, fov)
 		-- Ambient (fog) + side shading + player light. The wall hit world point in tile
 		-- units is the center of the hit tile (precise enough for lighting at this fidelity).
 		-- tileX/tileY may be nil/negative on the grey-fog fallback path; default to 0.
-		local tileAmbient = appearance and appearance.light  -- nil if no override
-		local wx = (slice.tileX or 0) + 0.5
-		local wy = (slice.tileY or 0) + 0.5
+		local tileAmbient = if sectorTexId then slice.light else appearance and appearance.light  -- nil if no override
+		local wx = if sectorTexId then slice.wx else (slice.tileX or 0) + 0.5
+		local wy = if sectorTexId then slice.wy else (slice.tileY or 0) + 0.5
 
 		-- Static-emitter contribution for this column's world point (constant down the column). Fogged
 		-- by the column's ray distance so a far wall beyond the fog stays dark (matches the surfaces).
@@ -700,7 +719,11 @@ function FPRenderer:RenderWalls(slices, pitchOffset, px, py, angle, fov)
 		end
 
 		local texData = nil
-		if hasRoomTile then
+		if sectorTexId then
+			-- Sector slice: texture comes straight from the hit sidedef. Unloaded
+			-- (async init) or untextured falls to the grey fog loop below.
+			texData = self._wallTexCache[sectorTexId]
+		elseif hasRoomTile then
 			local texId = appearance.textures and appearance.textures.face
 			if texId then
 				texData = self._wallTexCache[texId]
@@ -727,8 +750,10 @@ function FPRenderer:RenderWalls(slices, pitchOffset, px, py, angle, fov)
 				end
 				continue
 			end
-		else
-			-- No roomData: grey fog fallback.
+		end
+		if not texData then
+			-- No roomData, or a sector texture that has not finished its async
+			-- load: grey fog fallback.
 			for row = drawStart, drawEnd do
 				local bb = b
 				if flashMode then
@@ -862,10 +887,9 @@ function FPRenderer:RenderWalls(slices, pitchOffset, px, py, angle, fov)
 	Profiler.End("fp.walls.commit")
 end
 
--- Called once after construction (and again on room transitions) to load all unique wall
--- textures from TileTypes for the room's textureSet and create the wall render target and
--- reusable buffer. Runs async so the caller is not blocked.
-function FPRenderer:InitWallTextures(roomData, tileTypes)
+-- (Re)creates the wall render target, reusable buffers, and per-column scratch,
+-- and empties the wall texture cache. Shared by both wall texture loaders below.
+function FPRenderer:_resetWallTargets()
 	local AssetService = game:GetService("AssetService")
 
 	-- Destroy any previous render target before creating anew: EditableImages count against
@@ -899,6 +923,53 @@ function FPRenderer:InitWallTextures(roomData, tileTypes)
 	self._wallCanvas.Visible = self._parallelWalls == nil
 
 	self._wallTexCache = {}
+end
+
+-- Loads one wall texture into the cache: raw RGBA buffer + colormap LUT + opacity
+-- scan, resolution-capped first. No-op when already cached; a failed fetch warns
+-- and that texture's columns fall back to solid color / grey fog.
+function FPRenderer:_loadWallTexture(texId)
+	if self._wallTexCache[texId] then return end
+	local AssetService = game:GetService("AssetService")
+	local ok, result = pcall(function()
+		return AssetService:CreateEditableImageAsync(texId)
+	end)
+	if ok then
+		local texSize = result.Size
+		local texW    = texSize.X
+		local texH    = texSize.Y
+		-- Pre-cache the entire texture as a raw RGBA byte buffer (per-frame
+		-- ReadPixelsBuffer calls would stall the render thread). Layout: pixel (x,y)
+		-- starts at 0-based byte offset (y*texW + x)*4. The render path shades via
+		-- the colormap `lut` (see buildLUT); `opaque` gates the occlusion band.
+		local rawBuf = result:ReadPixelsBuffer(
+			Vector2.new(0, 0), Vector2.new(texW, texH)
+		)
+		result:Destroy()  -- release the source EditableImage's budget immediately
+		-- Cap resolution BEFORE the LUT build (see downscaleToCap); uploads decode at
+		-- their true size regardless of the declared textureSize in TileTypes.
+		local capped, cw, ch = downscaleToCap(rawBuf, texW, texH, TEX_CAP)
+		print(string.format(
+			"[TDFrame] wall texture %s: %dx%d -> %dx%d", texId, texW, texH, cw, ch
+		))
+		self._wallTexCache[texId] = {
+			buf    = capped,
+			lut    = buildLUT(capped, cw, ch),
+			opaque = isOpaque(capped, cw, ch),
+			w      = cw,
+			h      = ch,
+		}
+	else
+		warn("FPRenderer: failed to load wall texture:", texId, result)
+	end
+end
+
+-- Called once after construction (and again on room transitions) to load all unique wall
+-- textures from TileTypes for the room's textureSet and create the wall render target and
+-- reusable buffer. Runs async so the caller is not blocked.
+function FPRenderer:InitWallTextures(roomData, tileTypes)
+	self:_resetWallTargets()
+
 	local setName = if (tileTypes and roomData) then roomData.textureSet else nil
 	if not setName then
 		self:_configureParallelWalls()
@@ -912,38 +983,8 @@ function FPRenderer:InitWallTextures(roomData, tileTypes)
 	for _, tileDef in pairs(tileTypes) do
 		local textureSet = if tileDef.walkable then nil else tileDef.textureSets and tileDef.textureSets[setName]
 		local texId      = textureSet and textureSet.textures and textureSet.textures.face
-		if texId and not self._wallTexCache[texId] then
-			local ok, result = pcall(function()
-				return AssetService:CreateEditableImageAsync(texId)
-			end)
-			if ok then
-				local texSize = result.Size
-				local texW    = texSize.X
-				local texH    = texSize.Y
-				-- Pre-cache the entire texture as a raw RGBA byte buffer (per-frame
-				-- ReadPixelsBuffer calls would stall the render thread). Layout: pixel (x,y)
-				-- starts at 0-based byte offset (y*texW + x)*4. The render path shades via
-				-- the colormap `lut` (see buildLUT); `opaque` gates the occlusion band.
-				local rawBuf = result:ReadPixelsBuffer(
-					Vector2.new(0, 0), Vector2.new(texW, texH)
-				)
-				result:Destroy()  -- release the source EditableImage's budget immediately
-				-- Cap resolution BEFORE the LUT build (see downscaleToCap); uploads decode at
-				-- their true size regardless of the declared textureSize in TileTypes.
-				local capped, cw, ch = downscaleToCap(rawBuf, texW, texH, TEX_CAP)
-				print(string.format(
-					"[TDFrame] wall texture %s: %dx%d -> %dx%d", texId, texW, texH, cw, ch
-				))
-				self._wallTexCache[texId] = {
-					buf    = capped,
-					lut    = buildLUT(capped, cw, ch),
-					opaque = isOpaque(capped, cw, ch),
-					w      = cw,
-					h      = ch,
-				}
-			else
-				warn("FPRenderer: failed to load wall texture:", texId, result)
-			end
+		if texId then
+			self:_loadWallTexture(texId)
 		end
 	end
 
@@ -951,18 +992,32 @@ function FPRenderer:InitWallTextures(roomData, tileTypes)
 	self:_configureParallelWalls()
 end
 
+-- Sector-engine variant: loads an explicit list of wall texture asset ids (the
+-- unique sidedef textures of a sector map) instead of resolving through TileTypes.
+function FPRenderer:InitWallTexturesFromIds(texIds)
+	self:_resetWallTargets()
+	for _, texId in ipairs(texIds) do
+		self:_loadWallTexture(texId)
+	end
+	self:_configureParallelWalls()
+end
+
 -- Called once after construction (and again on room transitions) to load both the floor and
 -- ceiling textures and create the unified render target. Runs async; surfaceCanvas stays
 -- hidden until the render target is linked. Floor texture is resolved from TileTypes[1] using
 -- the room's textureSet; ceiling still comes from roomData.ceiling. Either may resolve to nil.
+-- Thin resolver over InitSurfaceTexturesFromIds, which the sector engine calls directly with
+-- its per-sector floor/ceiling texture ids.
 function FPRenderer:InitSurfaceTextures(roomData, tileTypes, ceilingTexId)
-	local AssetService = game:GetService("AssetService")
-
-	-- Resolve floor texture from TileTypes using room's textureSet.
 	local setName    = roomData and roomData.textureSet
 	local floorDef   = tileTypes and tileTypes[1]
 	local floorSet   = floorDef and setName and floorDef.textureSets and floorDef.textureSets[setName]
 	local floorTexId = floorSet and floorSet.textures and floorSet.textures.face
+	self:InitSurfaceTexturesFromIds(floorTexId, ceilingTexId)
+end
+
+function FPRenderer:InitSurfaceTexturesFromIds(floorTexId, ceilingTexId)
+	local AssetService = game:GetService("AssetService")
 
 	-- Destroy any previous render target before creating anew (EditableImage budget; see
 	-- InitWallTextures).

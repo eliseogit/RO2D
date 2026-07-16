@@ -1,5 +1,5 @@
 -- Assertions appended to the assembled smoke script. Upvalues available:
--- SectorMapBuilder, SectorMap, FlatData, StepData, GauntletData.
+-- SectorMapBuilder, SectorMap, SectorRaycaster, FlatData, StepData, GauntletData.
 local failed = false
 local function check(cond, msg)
 	if cond then
@@ -79,6 +79,63 @@ tj:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } 
 tj:Sector({ floorZ = 8, ceilZ = 16, points = { {64,16}, {128,16}, {128,48}, {64,48} } })
 local okTj = pcall(function() return SectorMap.new(tj:Compile()) end)
 check(okTj, "T-junction map loads (expect [warn] T-junction lines above)")
+
+-- ============================================================
+-- SectorRaycaster (phase 2a): single centered ray per cast (numCols = 1 aims
+-- straight down the view axis, so perpendicular distance = euclidean).
+-- ============================================================
+local function castOne(map, px, py, angle, maxDist)
+	local rc = SectorRaycaster.new(map, 1, math.rad(1))
+	return rc:Cast(px, py, angle, maxDist)[1]
+end
+
+-- Flat: facing +Y from spawn, the bottom border wall is 256 px = 16 tiles away.
+local r1 = castOne(flat, 480, 272, math.pi / 2, 20)
+check(math.abs(r1.distance - 16) < 0.01, "ray: flat bottom border at 16 tiles")
+check(r1.texId ~= nil, "ray: hit carries the sidedef texture id")
+check(r1.side == 1, "ray: horizontal wall face is side 1")
+check(math.abs(r1.wx - 30) < 0.01 and math.abs(r1.wy - 33) < 0.01, "ray: hit point in tile units")
+-- u = px along the linedef / 16: hit at x=480 on the 16..1904 border is 464 px
+-- from one end or 1424 from the other, depending on weld direction.
+check(r1.u and (math.abs(r1.u - 29) < 0.01 or math.abs(r1.u - 89) < 0.01),
+	"ray: u tiles once per 16 px along the linedef")
+
+-- Flat: +X from spawn threads the wall gaps; nearest solid wall (x=1392) is 57
+-- tiles out, beyond maxDist -> fog slice, same contract as the DDA.
+local r2 = castOne(flat, 480, 272, 0, 20)
+check(r2.distance == 20 and r2.texId == nil, "ray: out-of-range hit falls back to fog")
+
+-- Flat: vertical pillar face (west side of the 384..432 x 80..160 pillar).
+local r3 = castOne(flat, 300, 120, 0, 20)
+check(math.abs(r3.distance - (384 - 300) / 16) < 0.01, "ray: pillar west face distance")
+check(r3.side == 0, "ray: vertical wall face is side 0")
+
+-- Step: +X from spawn crosses BOTH portals and stops at C's east wall (x=800).
+local r4 = castOne(step, 160, 160, 0, 100)
+check(math.abs(r4.distance - (800 - 160) / 16) < 0.01, "ray: marched through two portals")
+
+-- Gauntlet: the 45-degree diagonal. From spawn toward (48, 272) the hit is at
+-- euclidean |(-48, 176)| px (verified against y = x + 224 by hand).
+local ddx, ddy = 48 - 96, 272 - 96
+local r5 = castOne(g, 96, 96, math.atan2(ddy, ddx), 100)
+check(math.abs(r5.distance - math.sqrt(ddx * ddx + ddy * ddy) / 16) < 0.01,
+	"ray: 45-degree wall hit at the exact euclidean distance")
+
+-- Gauntlet: pillar island from the west (hole loops are sector boundary too).
+local r6 = castOne(g, 100, 128, 0, 100)
+check(math.abs(r6.distance - (144 - 100) / 16) < 0.01, "ray: pillar island west face")
+
+-- Void start (noclip outside the map): all fog, no error.
+local r7 = castOne(g, -100, -100, 0, 20)
+check(r7.distance == 20 and r7.texId == nil, "ray: void start casts to fog")
+
+-- Sector light override plumbs through to the slice (used as tileAmbient).
+local lit = SectorMapBuilder.new("Lit")
+lit:Sector({ floorZ = 0, ceilZ = 16, light = 0.25, wallTex = "t",
+	points = { {0, 0}, {64, 0}, {64, 64}, {0, 64} } })
+local litMap = SectorMap.new(lit:Compile({ spawnX = 32, spawnY = 32 }))
+local r8 = castOne(litMap, 32, 32, 0, 20)
+check(r8.light == 0.25 and r8.texId == "t", "ray: sector light + wallTex reach the slice")
 
 if failed then
 	error("SECTOR SMOKE TESTS FAILED")

@@ -46,6 +46,7 @@ local DebugMinimap       = require(TDFrame.Core.DebugMinimap)
 -- while the maps are still hand-authored against a renderer that can't show them.
 local SectorMap          = require(TDFrame.Core.SectorMap)
 local SectorMapViewer    = require(TDFrame.Core.SectorMapViewer)
+local SectorRaycaster    = require(TDFrame.Core.SectorRaycaster)
 local SectorFlat         = require(TDFrame.World.SectorFlat)
 local SectorStep         = require(TDFrame.World.SectorStep)
 local SectorGauntlet     = require(TDFrame.World.SectorGauntlet)
@@ -682,6 +683,68 @@ function GameManager.Init()
 	local NUM_COLS = fpRenderer:GetWallW()  -- matches Medium default wallW = 180
 	local fpEngine = RaycastEngine.new(roomManager, NUM_COLS, FP_FOV)
 
+	-- ============================================================
+	-- Sector-engine FP dev mode (phase 2a): portal-march raycaster over the
+	-- compiled sector test maps. N enters/cycles maps, G returns to 2-D.
+	-- ============================================================
+	local sectorRaycaster = SectorRaycaster.new(nil, NUM_COLS, FP_FOV)
+	-- Noclip: FPController reused with a pass-through "room" (everything
+	-- walkable — sector collision is phase 3) and a throwaway entity, so the
+	-- real 2-D player never moves while flying around a test map.
+	local sectorFpController = FPController.new(
+		{ SetPosition = function() end, SetDirection = function() end },
+		{ IsWalkable = function() return true end },
+		nil
+	)
+	local sectorFpMapIndex = 1
+	-- Which world's textures the FP renderer currently holds ("room" or a sector
+	-- map name). The FP texture caches are singletons, so switching between the
+	-- tile room and a sector map swaps them (async — brief grey fog while loading).
+	local fpTexSource = "room"
+
+	local function enterSectorFpMap(map)
+		sectorRaycaster:SetMap(map)
+		sectorFpController:SetPosition(map.data.spawnX or 0, map.data.spawnY or 0)
+		sectorFpController:SetAngle(map.data.spawnAngle or 0)
+		if fpTexSource ~= map.name then
+			fpTexSource = map.name
+			local ids, seen = {}, {}
+			local function collect(id)
+				if id and not seen[id] then
+					seen[id] = true
+					ids[#ids + 1] = id
+				end
+			end
+			for _, sd in ipairs(map.sidedefs) do
+				collect(sd.midTex)
+				collect(sd.upperTex)
+				collect(sd.lowerTex)
+			end
+			-- Flat floor/ceiling (phase 2a): the surface pass still assumes one
+			-- global height pair, so it borrows the spawn sector's textures.
+			local spawnSec = map.sectors[map:GetSectorAt(map.data.spawnX or 0, map.data.spawnY or 0) or 1]
+			task.spawn(function()
+				fpRenderer:InitWallTexturesFromIds(ids)
+				fpRenderer:InitSurfaceTexturesFromIds(spawnSec.floorTex, spawnSec.ceilTex)
+			end)
+		end
+		print("[TDFrame] sectorFP map: " .. map.name)
+	end
+
+	-- Restores the tile room's FP texture caches after leaving sector mode, so
+	-- re-entering the regular first-person view renders the room again.
+	local function restoreRoomFpAssets()
+		if fpTexSource == "room" then return end
+		fpTexSource = "room"
+		local ceil = currentRoom.ceiling
+		local ceilTexId = ceil and ceil.textures and ceil.textures.face
+		task.spawn(function()
+			fpRenderer:InitSurfaceTextures(currentRoom, TileTypes, ceilTexId)
+			fpRenderer:InitWallTextures(currentRoom, TileTypes)
+			fpRenderer:InitSpriteTextures(spriteTexInitStates(spriteManager:GetSpriteStates()))
+		end)
+	end
+
 	local qualityTiers   = { "Low", "Medium", "High", "Ultra" }
 	local qualityButtons = {}
 	local currentQuality = "Medium"
@@ -719,6 +782,8 @@ function GameManager.Init()
 		btn.Activated:Connect(function()
 			currentQuality = tier
 			fpRenderer:SetQuality(tier, fpEngine)
+			-- The sector caster's column count must track the new wall width too.
+			sectorRaycaster:RebuildRays(fpRenderer:GetWallW(), FP_FOV)
 			updateQualityButtons()
 		end)
 	end
@@ -1161,6 +1226,62 @@ function GameManager.Init()
 		end,
 	})
 
+	-- Sector-engine FP dev mode: same renderer, sector slices instead of DDA
+	-- slices, noclip movement, no sprites/emitters. See the setup block above.
+	stateMachine:Register("sectorFP", {
+		onEnter = function()
+			enterSectorFpMap(sectorTestMaps[sectorFpMapIndex])
+			-- The renderer must not resolve tile appearance or sample the tile
+			-- room's emitter lightmap while sector slices drive it.
+			fpRenderer:SetRoomData(nil)
+			fpRenderer:SetEmitters(nil)
+			fpRenderer:SetSpriteEmitters(nil, nil)
+			if parallelSurfaces then
+				parallelSurfaces:SetStaticEmitters(nil)
+			end
+			UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+			fpRenderer:Show()
+			worldContainer.Visible = false
+			objectRenderer:Hide()
+			indicator.Visible = false
+		end,
+		onExit = function()
+			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+			fpRenderer:Hide()
+			worldContainer.Visible = true
+			objectRenderer:Show()
+			-- Restore the tile room's data, emitters, and texture caches so the
+			-- regular FP view works again.
+			fpRenderer:SetRoomData(currentRoom)
+			fpRenderer:SetEmitters(currentEmitterMap)
+			fpRenderer:SetSpriteEmitters(currentEmitterMap, nil)
+			if parallelSurfaces then
+				parallelSurfaces:SetStaticEmitters(currentEmitterMap)
+			end
+			restoreRoomFpAssets()
+		end,
+		onUpdate = function(dt)
+			sectorFpController:Step(dt, inputHandler)
+			local px, py = sectorFpController:GetPosition()
+			local angle  = sectorFpController:GetAngle()
+			local pitch  = sectorFpController:GetPitchOffset()
+			Profiler.Begin("fp.cast")
+			local slices = sectorRaycaster:Cast(px, py, angle, FP_DIST)
+			Profiler.End("fp.cast")
+			Profiler.Begin("fp.walls")
+			fpRenderer:RenderWalls(slices, pitch, px, py, angle, FP_FOV)
+			Profiler.End("fp.walls")
+			Profiler.Begin("fp.surfaces")
+			fpRenderer:RenderSurfaces(px, py, angle, FP_FOV, pitch)
+			Profiler.End("fp.surfaces")
+			-- No sprites in the test maps, but in parallel-walls mode this call
+			-- is what dispatches the packed wall columns to the strip workers.
+			Profiler.Begin("fp.sprites")
+			fpRenderer:RenderSprites({}, px, py, angle, FP_FOV, pitch)
+			Profiler.End("fp.sprites")
+		end,
+	})
+
 	-- PLAY button starts the game
 	playButton.Activated:Connect(function()
 		if stateMachine:GetCurrent() ~= "title" then return end
@@ -1187,11 +1308,22 @@ function GameManager.Init()
 				stateMachine:Enter(prevState)
 			end
 		elseif input.KeyCode == Enum.KeyCode.G then
-			-- G toggles between 2-D top-down and first-person view.
+			-- G toggles between 2-D top-down and first-person view, and exits
+			-- the sector-engine dev view back to 2-D.
 			if cur == "playing" and not transitioning then
 				stateMachine:Enter("firstPerson")
-			elseif cur == "firstPerson" then
+			elseif cur == "firstPerson" or cur == "sectorFP" then
 				stateMachine:Enter("playing")
+			end
+		elseif input.KeyCode == Enum.KeyCode.N then
+			-- N enters the sector-engine FP dev mode; pressing it again cycles
+			-- through the compiled test maps in place (no state re-entry, so the
+			-- mouse lock and canvas visibility are untouched).
+			if cur == "playing" and not transitioning and #sectorTestMaps > 0 then
+				stateMachine:Enter("sectorFP")
+			elseif cur == "sectorFP" then
+				sectorFpMapIndex = sectorFpMapIndex % #sectorTestMaps + 1
+				enterSectorFpMap(sectorTestMaps[sectorFpMapIndex])
 			end
 		elseif input.KeyCode == Enum.KeyCode.T then
 			-- T toggles the debug minimap; works in both 2-D and FP modes.
@@ -1208,7 +1340,7 @@ function GameManager.Init()
 			-- M cycles the sector-map debug viewer through the compiled test maps
 			-- (phase 1 authoring aid), then back to hidden. Available wherever the
 			-- minimap is; the overlay covers the screen but doesn't pause the game.
-			if cur == "playing" or cur == "firstPerson" then
+			if cur == "playing" or cur == "firstPerson" or cur == "sectorFP" then
 				sectorViewIndex += 1
 				if sectorViewIndex > #sectorTestMaps then
 					sectorViewIndex = 0
