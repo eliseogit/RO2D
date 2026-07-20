@@ -287,10 +287,15 @@ function SectorMap.new(data)
 	return self
 end
 
+-- Membership test for one known sector — the cheap "am I still here?" query
+-- movement code asks every frame before falling back to the global scan.
+function SectorMap:PointInSector(si: number, x: number, y: number): boolean
+	return pointInSector(self, si, x, y)
+end
+
 -- Sector index containing world point (x, y), or nil in the void. Brute scan with
 -- bbox prefilter — fine for spawn/teleport/debug lookups. Movement code (phase 3)
--- should track its sector incrementally across crossed linedefs, not call this
--- per step.
+-- should check its last sector via PointInSector first, not call this per step.
 function SectorMap:GetSectorAt(x: number, y: number)
 	for si in ipairs(self.sectors) do
 		if pointInSector(self, si, x, y) then

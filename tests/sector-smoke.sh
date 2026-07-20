@@ -24,6 +24,18 @@ trap 'rm -f "$OUT"' EXIT
 	echo 'local SectorMap = (function()'
 	grep -v '^--!' "$TD/Core/SectorMap.luau"
 	echo 'end)()'
+	echo 'local SectorMover = (function()'
+	grep -v '^--!' "$TD/Core/SectorMover.luau"
+	echo 'end)()'
+	echo 'local SectorGeometry = (function()'
+	grep -v '^--!' "$TD/Core/SectorGeometry.luau"
+	echo 'end)()'
+	echo 'local SectorWorldBuilder = (function()'
+	grep -v "require(script" "$TD/Core/SectorWorldBuilder.luau"
+	echo 'end)()'
+	echo 'local SectorMeshBuilder = (function()'
+	grep -v "require(script" "$TD/Core/SectorMeshBuilder.luau"
+	echo 'end)()'
 	echo 'local SectorRaycaster = (function()'
 	grep -v '^--!' "$TD/Core/SectorRaycaster.luau"
 	echo 'end)()'

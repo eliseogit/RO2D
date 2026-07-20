@@ -16,7 +16,11 @@ local CANVAS_H          = 540    -- used in GetPitchOffset to compute horizon sh
 -- Pitch limit is expressed in canvas pixels (the unit the renderer consumes) and
 -- converted to radians for the clamp on _pitchAngle. FPController is the single
 -- source of truth for pitch limits; FPRenderer trusts whatever offset it receives.
-local MAX_PITCH_OFFSET  = CANVAS_H * 0.75
+-- 0.45 (was 0.75): look up/down renders as Y-shear, whose distortion grows with
+-- the horizon offset — the range cap IS the distortion control (an effective
+-- ~24 degrees against the renderer's vertical focal). Raise it back toward 0.75
+-- only if the stretched-world feel at full tilt is acceptable.
+local MAX_PITCH_OFFSET  = CANVAS_H * 0.45
 local MAX_PITCH         = math.atan(MAX_PITCH_OFFSET / (CANVAS_H / 2))
 local RADIUS            = 14     -- collision half-size; close to PlayerController SPRITE_HALF=15
                                  -- also used as the player half-size on both axes in the sprite AABB
@@ -98,7 +102,10 @@ local function noSprite(colliders, cx, cy)
 	return true
 end
 
-function FPController:Step(dt, inputHandler)
+-- Applies this frame's mouse/mobile look delta to yaw and pitch. Split out of
+-- Step so callers that drive movement elsewhere (the sector engine's walk mode
+-- feeds SectorMover instead) can reuse the exact same look feel.
+function FPController:UpdateLook(inputHandler)
 	-- GetMouseDelta() returns pixels moved since last frame; only meaningful while mouse is locked.
 	local delta = UserInputService:GetMouseDelta()
 	-- Mobile look-swipe delta accumulates in MobileControls between frames; consume it
@@ -116,6 +123,10 @@ function FPController:Step(dt, inputHandler)
 		self._pitchAngle + delta.Y * PITCH_SENSITIVITY,
 		-MAX_PITCH, MAX_PITCH
 	)
+end
+
+function FPController:Step(dt, inputHandler)
+	self:UpdateLook(inputHandler)
 
 	local v = inputHandler:GetMoveVector()
 	-- InputHandler gives v.Y=-1 for W ("up" in screen space); negate to get fwd=+1 meaning forward.

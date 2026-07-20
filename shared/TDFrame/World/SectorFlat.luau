@@ -43,4 +43,11 @@ return B:Compile({
 	spawnX     = 480,
 	spawnY     = 272,
 	spawnAngle = 0,  -- radians; 0 faces +X, matching FPController's convention
+	-- Face the east wall and press Z to travel (the "one tile ahead" check).
+	exits = {
+		{ x = 1900, y = 272, targetMap = "SectorStep", spawnX = 64, spawnY = 160 },
+	},
+	interactables = {
+		{ x = 480, y = 24, dialogue = { "The old Room01, for those who know :)", "Please speed I need this" } },
+	},
 })

@@ -59,8 +59,13 @@ sector(24, 72, {
 })
 
 -- 7. Pit: same loop as the platform's hole; floor 16 below the platform, so
--- getting out requires a jump (or is impossible pre-phase-3 — that's the test).
-sector(8, 72, { {544, 176}, {608, 176}, {608, 240}, {544, 240} })
+-- getting out requires a jump. light = 0.55: the sector-light showcase — the
+-- pit reads darker than its surroundings in BOTH views.
+B:Sector({
+	floorZ = 8, ceilZ = 72, light = 0.55,
+	floorTex = FLOOR_TEX, ceilTex = CEIL_TEX, wallTex = WALL_TEX,
+	points = { {544, 176}, {608, 176}, {608, 240}, {544, 240} },
+})
 
 -- 8. Low corridor south of the platform: 16 px of headroom (floor 24, ceil 40),
 -- passable but visibly tight. East edge split at y=304/336 for the alcove.
@@ -81,4 +86,21 @@ return B:Compile({
 	spawnX     = 96,
 	spawnY     = 96,
 	spawnAngle = 0,
+	-- Sprite z/occlusion showcase: hall floor (0), platform (24), and INSIDE the
+	-- pit (8) — the pit one must be progressively hidden by the near pit edge as
+	-- the viewer backs away (event-window occlusion, not just wall depth).
+	objects = {
+		{ type = "test_object", x = 200, y = 220 },
+		{ type = "test_object", x = 520, y = 64 },
+		{ type = "test_object", x = 576, y = 208 },
+	},
+	-- Static light emitters (torches): world px positions, radius in TILES,
+	-- intensity [0,1]. PointLights in 3-D, radial pools in the 2-D overlay.
+	emitters = {
+		{ x = 120, y = 64,  radius = 6, intensity = 0.9 },
+		{ x = 576, y = 48,  radius = 6, intensity = 0.9 },
+	},
+	exits = {
+		{ x = 34, y = 96, targetMap = "SectorStep", spawnX = 760, spawnY = 160 },
+	},
 })

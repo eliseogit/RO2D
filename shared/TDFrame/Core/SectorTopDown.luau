@@ -1,0 +1,517 @@
+--!native
+-- SectorTopDown: the 2-D top-down presentation of a sector map — the other half
+-- of the framework's signature 2-D <-> first-person switch. Deliberately
+-- reproduces the old tile game's look (16 px world, zoom-scrolled camera,
+-- bottom-anchored Y-sorted sprites, the shared player walk-cycle sheet) on top
+-- of sector maps and the SHARED SectorMover position, so switching views never
+-- moves the player.
+--
+-- World visual: the whole map rasterized ONCE per load into EditableImage
+-- slices (the 1024 px per-dimension EditableImage cap forces slicing) parented
+-- to a zoom-scaled scrolling container — the same container/camera math the
+-- old CameraController used. Rasterization walks each sector's sweep
+-- trapezoids (SectorGeometry.Trapezoids — no per-pixel point-in-sector),
+-- sampling the sector's floor texture tiled once per 16 px tile and shaded
+-- subtly by floor height so stairs and pits read in 2-D. Pixels in no sector
+-- (solid regions, pillar interiors, the outside) fill with the map's wall
+-- texture, which is what the old tile walls looked like from above.
+--
+-- Textures load via CreateEditableImageAsync (owned-asset rule, same as the
+-- old engine); a failed fetch falls back to flat colors, never a blank map.
+local AssetService = game:GetService("AssetService")
+
+local SectorGeometry   = require(script.Parent.SectorGeometry)
+local PlayerAnimations = require(script.Parent.Parent.Player.PlayerAnimations)
+
+local SectorTopDown = {}
+SectorTopDown.__index = SectorTopDown
+
+local TILE_PX    = 16    -- world px per tile (texture repeat period)
+local SLICE_MAX  = 1024  -- EditableImage per-dimension cap
+local CANVAS_W   = 960   -- canvas coordinate space (16:9, matches Renderer)
+local CANVAS_H   = 540
+local CAM_LERP   = 8     -- camera exponential follow rate (old CameraController)
+local PLAYER_PX  = 32    -- player sprite display size (old 2-tile footprint)
+local PLAYER_Z   = 10    -- old ZIndex convention: player above Y-sorted sprites' base
+local SPRITE_Z   = 5     -- sprite base ZIndex; + world row for Y-sorting
+-- Floor-height shade ramp: lowest floor 0.75, highest 1.0 — subtle enough to
+-- keep the flat-2D look, strong enough that steps read. (New vs the old game,
+-- which had no heights to show.)
+local SHADE_LO, SHADE_HI = 0.75, 1.0
+
+local FALLBACK_FLOOR = Color3.fromRGB(40, 40, 46)
+local FALLBACK_WALL  = Color3.fromRGB(150, 150, 160)
+
+-- Darkness overlay resolution: a viewport-sized light field, alpha = 1 - b, so
+-- source-over compositing multiplies everything beneath by the brightness.
+-- Same technique (and resolution) as the old engine's overlay pass.
+local OV_W, OV_H  = 240, 135
+local OV_STRIDE   = 4  -- exact lighting eval every 4th pixel, lerped between
+
+function SectorTopDown.new(canvas)
+	local container = Instance.new("Frame")
+	container.Name                   = "TopDownWorld"
+	container.BackgroundTransparency = 1
+	container.BorderSizePixel        = 0
+	container.Visible                = false
+	container.Parent                 = canvas
+
+	-- Darkness overlay: fixed to the viewport (canvas), ABOVE the scrolling
+	-- world container (ZIndex 1) and its sprites, below pause/title (85+).
+	local ovImg = AssetService:CreateEditableImage({ Size = Vector2.new(OV_W, OV_H) })
+	local ovLabel = Instance.new("ImageLabel")
+	ovLabel.Name                   = "DarknessOverlay"
+	ovLabel.Size                   = UDim2.fromScale(1, 1)
+	ovLabel.BackgroundTransparency = 1
+	ovLabel.ScaleType              = Enum.ScaleType.Stretch
+	ovLabel.ZIndex                 = 40
+	ovLabel.Visible                = false
+	ovLabel.ImageContent           = Content.fromObject(ovImg)
+	ovLabel.Parent                 = canvas
+
+	return setmetatable({
+		_canvas    = canvas,
+		_container = container,
+		_map       = nil,
+		_zoom      = 2,
+		_camX      = 0,  -- world px of the viewport's top-left corner
+		_camY      = 0,
+		_slices    = {},  -- EditableImages + labels for the world raster
+		_spriteSlots = {},  -- state.id -> ImageLabel
+		_player      = nil, -- the local player's ImageLabel
+		_animTimer   = 0,
+		_gen         = 0,   -- LoadMap generation guard for the async raster
+		_ovImg     = ovImg,
+		_ovLabel   = ovLabel,
+		_ovBuf     = buffer.create(OV_W * OV_H * 4),
+		_ovScratch = table.create(math.floor((OV_W - 1) / OV_STRIDE) + 2, 0),
+		_lightCfg  = nil,  -- SetLighting; nil = no overlay (full bright)
+		_emitters  = nil,  -- prepared { x, y, radiusPx, intensity } list
+	}, SectorTopDown)
+end
+
+-- Lighting inputs for the darkness overlay: the live config table (ambient +
+-- playerLight; the 2-D player light renders as a radial pool regardless of the
+-- FP beam mode) and the map's emitters as { x, y, radiusPx, intensity }.
+function SectorTopDown:SetLighting(cfg, emitters)
+	self._lightCfg = cfg
+	self._emitters = if emitters and #emitters > 0 then emitters else nil
+end
+
+-- Fetches one texture as a raw RGBA buffer {buf, w, h}; nil on failure.
+local function fetchTexture(texId)
+	if not texId then return nil end
+	local ok, result = pcall(function()
+		return AssetService:CreateEditableImageAsync(texId)
+	end)
+	if not ok then
+		warn("[SectorTopDown] texture fetch failed: " .. tostring(texId))
+		return nil
+	end
+	local size = result.Size
+	local buf = result:ReadPixelsBuffer(Vector2.new(0, 0), size)
+	result:Destroy()
+	return { buf = buf, w = size.X, h = size.Y }
+end
+
+-- Pre-shaded copy of a texture (per-channel multiply once, so the raster loop
+-- is a bare readu32/writeu32 per pixel). Cached per (texture, shade byte).
+local function shadedCopy(tex, shade, cache)
+	local key = tostring(tex) .. ":" .. math.floor(shade * 255)
+	local hit = cache[key]
+	if hit then return hit end
+	local n = tex.w * tex.h
+	local out = buffer.create(n * 4)
+	for i = 0, n - 1 do
+		local o = i * 4
+		buffer.writeu8(out, o,     math.floor(buffer.readu8(tex.buf, o)     * shade))
+		buffer.writeu8(out, o + 1, math.floor(buffer.readu8(tex.buf, o + 1) * shade))
+		buffer.writeu8(out, o + 2, math.floor(buffer.readu8(tex.buf, o + 2) * shade))
+		buffer.writeu8(out, o + 3, 255)
+	end
+	local entry = { buf = out, w = tex.w, h = tex.h }
+	cache[key] = entry
+	return entry
+end
+
+-- Solid-color pseudo-texture for fetch failures.
+local function solidTexture(color)
+	local buf = buffer.create(4)
+	buffer.writeu8(buf, 0, math.floor(color.R * 255))
+	buffer.writeu8(buf, 1, math.floor(color.G * 255))
+	buffer.writeu8(buf, 2, math.floor(color.B * 255))
+	buffer.writeu8(buf, 3, 255)
+	return { buf = buf, w = 1, h = 1 }
+end
+
+-- Rasterizes the map into EditableImage slices inside the container. Runs in
+-- the caller's (spawned) thread; `gen` guards against a map switch mid-build.
+local function buildRaster(self, map, gen)
+	local bounds = map.bounds
+	local minX, minY = bounds.Min.X, bounds.Min.Y
+	local mapW = bounds.Max.X - minX
+	local mapH = bounds.Max.Y - minY
+
+	-- Texture set: per-sector floors + the void/wall fill (first one-sided
+	-- sidedef's texture — the dominant wall look of the map).
+	local texCache = {}
+	local function textureFor(texId, fallback)
+		if texId and texCache[texId] == nil then
+			texCache[texId] = fetchTexture(texId) or false
+		end
+		local t = texId and texCache[texId]
+		return t or fallback
+	end
+	local wallTexId = nil
+	for _, L in ipairs(map.lines) do
+		if not L.twoSided then
+			wallTexId = map.sidedefs[L.front].midTex
+			if wallTexId then break end
+		end
+	end
+	local fallbackWall  = solidTexture(FALLBACK_WALL)
+	local fallbackFloor = solidTexture(FALLBACK_FLOOR)
+	local voidTex = textureFor(wallTexId, fallbackWall)
+
+	-- Floor-height shade range.
+	local minF, maxF = math.huge, -math.huge
+	for _, s in ipairs(map.sectors) do
+		if s.floorZ < minF then minF = s.floorZ end
+		if s.floorZ > maxF then maxF = s.floorZ end
+	end
+	local invRange = if maxF > minF then 1 / (maxF - minF) else 0
+
+	local shadeCache = {}
+	if gen ~= self._gen then return end
+
+	-- Slice grid over the map rect.
+	local sliceCols = math.ceil(mapW / SLICE_MAX)
+	local sliceRows = math.ceil(mapH / SLICE_MAX)
+	for sr = 0, sliceRows - 1 do
+		for sc = 0, sliceCols - 1 do
+			local x0 = minX + sc * SLICE_MAX          -- world px, inclusive
+			local y0 = minY + sr * SLICE_MAX
+			local w  = math.min(SLICE_MAX, minX + mapW - x0)
+			local h  = math.min(SLICE_MAX, minY + mapH - y0)
+			local buf = buffer.create(w * h * 4)
+
+			-- Void base: wall texture tiled across the slice.
+			do
+				local t = voidTex
+				local sx = t.w / TILE_PX
+				local sy = t.h / TILE_PX
+				for py = 0, h - 1 do
+					local ty = math.floor(((y0 + py) % TILE_PX) * sy) % t.h
+					local rowOff = py * w * 4
+					local texRow = ty * t.w
+					for px = 0, w - 1 do
+						local tx = math.floor(((x0 + px) % TILE_PX) * sx) % t.w
+						buffer.writeu32(buf, rowOff + px * 4,
+							buffer.readu32(t.buf, (texRow + tx) * 4))
+					end
+				end
+			end
+
+			-- Sector floors: sweep trapezoids, clipped to the slice. Shade =
+			-- height ramp x the sector's authored light level.
+			for si, sec in ipairs(map.sectors) do
+				local shade = (SHADE_LO + (sec.floorZ - minF) * invRange * (SHADE_HI - SHADE_LO))
+					* (sec.light or 1)
+				local base = textureFor(sec.floorTex, fallbackFloor)
+				local t = shadedCopy(base, shade, shadeCache)
+				local sx = t.w / TILE_PX
+				local sy = t.h / TILE_PX
+				for _, tz in ipairs(SectorGeometry.Trapezoids(map, si)) do
+					local pyA = math.max(math.floor(tz.y0 + 0.5), y0) - y0
+					local pyB = math.min(math.ceil(tz.y1 - 0.5), y0 + h) - y0 - 1
+					local invDy = 1 / (tz.y1 - tz.y0)
+					for py = pyA, pyB do
+						local wy = y0 + py + 0.5
+						local f = (wy - tz.y0) * invDy
+						local xL = tz.xT0 + f * (tz.xB0 - tz.xT0)
+						local xR = tz.xT1 + f * (tz.xB1 - tz.xT1)
+						local pxA = math.max(math.ceil(xL - 0.5), x0) - x0
+						local pxB = math.min(math.floor(xR - 0.5), x0 + w - 1) - x0
+						local ty = math.floor(((y0 + py) % TILE_PX) * sy) % t.h
+						local rowOff = py * w * 4
+						local texRow = ty * t.w
+						for px = pxA, pxB do
+							local tx = math.floor(((x0 + px) % TILE_PX) * sx) % t.w
+							buffer.writeu32(buf, rowOff + px * 4,
+								buffer.readu32(t.buf, (texRow + tx) * 4))
+						end
+					end
+				end
+			end
+
+			if gen ~= self._gen then return end
+			local img = AssetService:CreateEditableImage({ Size = Vector2.new(w, h) })
+			img:WritePixelsBuffer(Vector2.new(0, 0), Vector2.new(w, h), buf)
+			local label = Instance.new("ImageLabel")
+			label.Name                   = "Slice_" .. sc .. "_" .. sr
+			label.BackgroundTransparency = 1
+			label.BorderSizePixel        = 0
+			label.ScaleType              = Enum.ScaleType.Stretch
+			label.ResampleMode           = Enum.ResamplerMode.Pixelated
+			label.Size                   = UDim2.fromScale(w / mapW, h / mapH)
+			label.Position               = UDim2.fromScale((x0 - minX) / mapW, (y0 - minY) / mapH)
+			label.ZIndex                 = 1
+			label.ImageContent           = Content.fromObject(img)
+			label.Parent                 = self._container
+			self._slices[#self._slices + 1] = { img = img, label = label }
+		end
+	end
+end
+
+-- Loads a map: resets the container, kicks the async raster, rebuilds the
+-- player label. Sprite labels pool lazily in Update.
+function SectorTopDown:LoadMap(map)
+	self._gen += 1
+	local gen = self._gen
+	self._map  = map
+	self._zoom = map.data.zoom2d or 2
+	for _, s in ipairs(self._slices) do
+		s.img:Destroy()
+		s.label:Destroy()
+	end
+	self._slices = {}
+	for _, label in pairs(self._spriteSlots) do
+		label:Destroy()
+	end
+	self._spriteSlots = {}
+	if self._player then
+		self._player:Destroy()
+		self._player = nil
+	end
+
+	local bounds = map.bounds
+	local mapW = bounds.Max.X - bounds.Min.X
+	local mapH = bounds.Max.Y - bounds.Min.Y
+	-- Old CameraController convention: the container spans the whole map,
+	-- scaled by zoom against the 960x540 canvas space.
+	self._container.Size = UDim2.fromScale(mapW / CANVAS_W * self._zoom, mapH / CANVAS_H * self._zoom)
+
+	-- Player: the shared walk-cycle sheet, 32x32 display, center-anchored.
+	local player = Instance.new("ImageLabel")
+	player.Name                   = "Player"
+	player.AnchorPoint            = Vector2.new(0.5, 0.5)
+	player.Size                   = UDim2.fromScale(PLAYER_PX / mapW, PLAYER_PX / mapH)
+	player.BackgroundTransparency = 1
+	player.BorderSizePixel        = 0
+	player.Image                  = PlayerAnimations.SHEET
+	player.ImageRectSize          = Vector2.new(PlayerAnimations.FRAME_W, PlayerAnimations.FRAME_H)
+	player.ImageRectOffset        = PlayerAnimations.ANIMATIONS.idle_down[1]
+	player.ResampleMode           = Enum.ResamplerMode.Pixelated
+	player.ZIndex                 = PLAYER_Z
+	player.Parent                 = self._container
+	self._player = player
+
+	-- Snap the camera onto the spawn immediately (no cross-map pan).
+	local viewW = CANVAS_W / self._zoom
+	local viewH = CANVAS_H / self._zoom
+	self._camX = math.clamp((map.data.spawnX or 0) - viewW / 2,
+		bounds.Min.X, math.max(bounds.Min.X, bounds.Max.X - viewW))
+	self._camY = math.clamp((map.data.spawnY or 0) - viewH / 2,
+		bounds.Min.Y, math.max(bounds.Min.Y, bounds.Max.Y - viewH))
+
+	task.spawn(buildRaster, self, map, gen)
+end
+
+-- Current camera state (world px top-left + zoom): consumers positioning
+-- canvas-space UI over world points (the [Z] prompt) need this mapping.
+function SectorTopDown:GetCamera(): (number, number, number)
+	return self._camX, self._camY, self._zoom
+end
+
+function SectorTopDown:Show()
+	self._container.Visible = true
+	-- Overlay visibility resolves each Update (config may disable lighting).
+end
+
+function SectorTopDown:Hide()
+	self._container.Visible = false
+	self._ovLabel.Visible = false
+end
+
+-- Renders the darkness overlay for the current viewport: brightness = ambient
+-- + radial player light + radial emitters, exact at every OV_STRIDE-th pixel
+-- and lerped between (the old overlay's two-phase scheme). Alpha-only image:
+-- RGB stays 0, alpha = (1 - b) * 255 packed as the u32 high byte.
+local function renderOverlay(self, px, py)
+	local cfg = self._lightCfg
+	if not cfg or cfg.enabled == false then
+		self._ovLabel.Visible = false
+		return
+	end
+	self._ovLabel.Visible = self._container.Visible
+
+	local ambient = cfg.ambientLight or 1
+	local pl = cfg.playerLight
+	local plOn = (pl and pl.enabled) == true
+	local plRadius = if plOn then (pl.radius or 8) * TILE_PX else 1
+	local invPlRadius = 1 / plRadius
+	local plIntensity = if plOn then (pl.intensity or 1) else 0
+	local emitters = self._emitters
+
+	local buf = self._ovBuf
+	local scratch = self._ovScratch
+	local viewW = CANVAS_W / self._zoom
+	local viewH = CANVAS_H / self._zoom
+	local stepX = viewW / OV_W
+	local stepY = viewH / OV_H
+	local strideX = stepX * OV_STRIDE
+	local wx0 = self._camX + 0.5 * stepX
+	local nB = math.floor((OV_W - 1) / OV_STRIDE) + 2
+
+	for by = 0, OV_H - 1 do
+		local wy = self._camY + (by + 0.5) * stepY
+		local rowOff = by * OV_W
+
+		-- Phase 1: exact brightness at chunk boundaries.
+		local wx = wx0
+		for ci = 1, nB do
+			local b = ambient
+			if plOn then
+				local dx = wx - px
+				local dy = wy - py
+				local f = 1 - math.sqrt(dx * dx + dy * dy) * invPlRadius
+				if f > 0 then
+					b += f * f * plIntensity
+				end
+			end
+			if emitters then
+				for _, e in ipairs(emitters) do
+					local dx = wx - e.x
+					local dy = wy - e.y
+					local f = 1 - math.sqrt(dx * dx + dy * dy) / e.radiusPx
+					if f > 0 then
+						b += f * f * e.intensity
+					end
+				end
+			end
+			scratch[ci] = if b > 1 then 1 else b
+			wx += strideX
+		end
+
+		-- Phase 2: lerp between boundaries, write the darkness alpha.
+		local ci = 1
+		local bCur = scratch[1]
+		local bStep = (scratch[2] - bCur) / OV_STRIDE
+		local bCount = OV_STRIDE
+		for bx = 0, OV_W - 1 do
+			if bCount == 0 then
+				ci += 1
+				bCur = scratch[ci]
+				bStep = (scratch[ci + 1] - bCur) / OV_STRIDE
+				bCount = OV_STRIDE
+			end
+			buffer.writeu32(buf, (rowOff + bx) * 4,
+				(255 - math.floor(bCur * 255 + 0.5)) * 16777216)
+			bCur += bStep
+			bCount -= 1
+		end
+	end
+	self._ovImg:WritePixelsBuffer(Vector2.new(0, 0), Vector2.new(OV_W, OV_H), buf)
+end
+
+-- Mirrors the old ObjectRenderer asset application (single asset or sheet frame).
+local function applyAsset(label, assetData)
+	if not assetData then
+		label.Image = ""
+		return
+	end
+	if assetData.kind == "sheet" then
+		label.Image           = assetData.sheet or ""
+		label.ImageRectSize   = assetData.frameSize or Vector2.new(0, 0)
+		label.ImageRectOffset = assetData.offset or Vector2.new(0, 0)
+	else
+		label.Image           = assetData.asset or ""
+		label.ImageRectSize   = Vector2.new(0, 0)
+		label.ImageRectOffset = Vector2.new(0, 0)
+	end
+end
+
+-- Per-frame update: camera follow, player sprite, object sprites.
+-- facing: "up"/"down"/"left"/"right"; moving drives the walk cycle.
+function SectorTopDown:Update(dt, px, py, facing, moving, spriteStates)
+	local map = self._map
+	if not map then return end
+	local bounds = map.bounds
+	local minX, minY = bounds.Min.X, bounds.Min.Y
+	local mapW = bounds.Max.X - minX
+	local mapH = bounds.Max.Y - minY
+
+	-- Camera: exponential follow, clamped to the map rect (old math).
+	local viewW = CANVAS_W / self._zoom
+	local viewH = CANVAS_H / self._zoom
+	local targetX = math.clamp(px - viewW / 2, minX, math.max(minX, bounds.Max.X - viewW))
+	local targetY = math.clamp(py - viewH / 2, minY, math.max(minY, bounds.Max.Y - viewH))
+	local factor = math.min(CAM_LERP * dt, 1)
+	self._camX += (targetX - self._camX) * factor
+	self._camY += (targetY - self._camY) * factor
+	self._container.Position = UDim2.fromScale(
+		-(self._camX - minX) * self._zoom / CANVAS_W,
+		-(self._camY - minY) * self._zoom / CANVAS_H
+	)
+
+	-- Player: position + walk/idle frame from the shared sheet.
+	local player = self._player
+	if player then
+		player.Position = UDim2.fromScale((px - minX) / mapW, (py - minY) / mapH)
+		local frames
+		if moving then
+			self._animTimer += dt
+			frames = PlayerAnimations.ANIMATIONS[facing] or PlayerAnimations.ANIMATIONS.down
+			local idx = math.floor(self._animTimer * PlayerAnimations.WALK_FPS) % #frames + 1
+			player.ImageRectOffset = frames[idx]
+		else
+			self._animTimer = 0
+			frames = PlayerAnimations.ANIMATIONS["idle_" .. facing] or PlayerAnimations.ANIMATIONS.idle_down
+			player.ImageRectOffset = frames[1]
+		end
+	end
+
+	-- Object sprites: pooled by id, bottom-anchored, Y-sorted (old convention).
+	local present = {}
+	for _, state in ipairs(spriteStates) do
+		local def = state.spriteDef
+		if not def then continue end
+		local label = self._spriteSlots[state.id]
+		if not label then
+			label = Instance.new("ImageLabel")
+			label.Name                   = "Sprite_" .. tostring(state.id)
+			label.AnchorPoint            = if state.centerAnchored then Vector2.new(0.5, 0.5) else Vector2.new(0.5, 1)
+			label.Size                   = UDim2.fromScale(def.width * TILE_PX / mapW, def.height * TILE_PX / mapH)
+			label.BackgroundTransparency = 1
+			label.BorderSizePixel        = 0
+			label.ResampleMode           = Enum.ResamplerMode.Pixelated
+			label.Parent                 = self._container
+			self._spriteSlots[state.id] = label
+		end
+		present[state.id] = true
+		label.Position = UDim2.fromScale((state.x - minX) / mapW, (state.y - minY) / mapH)
+		label.ZIndex   = SPRITE_Z + math.floor(state.y / TILE_PX)
+		applyAsset(label, state.asset)
+	end
+	for id, label in pairs(self._spriteSlots) do
+		if not present[id] then
+			label:Destroy()
+			self._spriteSlots[id] = nil
+		end
+	end
+
+	renderOverlay(self, px, py)
+end
+
+function SectorTopDown:Destroy()
+	self._gen += 1
+	for _, s in ipairs(self._slices) do
+		s.img:Destroy()
+	end
+	self._slices = {}
+	self._ovImg:Destroy()
+	self._ovLabel:Destroy()
+	self._container:Destroy()
+end
+
+return SectorTopDown

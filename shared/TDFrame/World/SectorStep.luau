@@ -39,4 +39,18 @@ return B:Compile({
 	spawnX     = 160,
 	spawnY     = 160,
 	spawnAngle = 0,
+	-- One sprite per floor level: their feet must sit on 0 and 8 px floors
+	-- respectively in the FP view (implicit sprite z = containing sector floor).
+	objects = {
+		{ type = "test_object", x = 160, y = 80 },
+		{ type = "test_object", x = 400, y = 80 },
+	},
+	-- One torch in room B (see SectorGauntlet for the emitter field shape).
+	emitters = {
+		{ x = 400, y = 160, radius = 6, intensity = 0.9 },
+	},
+	exits = {
+		{ x = 34,  y = 160, targetMap = "SectorFlat",     spawnX = 1860, spawnY = 272 },
+		{ x = 798, y = 160, targetMap = "SectorGauntlet", spawnX = 96,   spawnY = 96 },
+	},
 })

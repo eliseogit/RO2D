@@ -19,14 +19,19 @@ local PlayerAnimations = require(script.Parent.Parent.Player.PlayerAnimations)
 -- a fresh target is reached just as the next one is expected to arrive.
 local UPDATE_INTERVAL = 0.1
 
--- Synthetic sprite definition shared by every remote player. Mirrors the local
--- player's 32x32 on-screen footprint (2 tiles at tileSize 16) so both renderers
--- size remote sprites like the local one. collision=false keeps remote players
--- out of the collision/hitbox systems entirely.
+-- Synthetic sprite definition shared by every remote player. width/height (2x2
+-- tiles = the 32px readability-oversized 2-D convention) size the TOP-DOWN
+-- sprite like the local player's. billboardWidth/Height size the 3-D billboard
+-- instead: 1 tile tall = the 12px-ish physical player height in the native
+-- world (a 2-tile billboard would tower over the 1-tile walls), 0.75 wide to
+-- keep the 24:32 frame aspect. collision=false keeps remote players out of the
+-- collision systems entirely.
 local REMOTE_PLAYER_DEF = {
-	width     = 2,
-	height    = 2,
-	collision = false,
+	width           = 2,
+	height          = 2,
+	billboardWidth  = 0.75,
+	billboardHeight = 1,
+	collision       = false,
 }
 
 local RemoteEntityManager = {}
