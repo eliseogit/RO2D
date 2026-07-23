@@ -22,7 +22,13 @@
 --
 -- Output (world px everywhere, matching the map):
 --   sectors[si] = { tris = { {ax,ay, bx,by, cx,cy}, ... }, floorZ, ceilZ }
---   walls = { { x1, y1, x2, y2, z0, z1, tex }, ... }
+--   walls = { { x1, y1, x2, y2, z0, z1, tex, light, offsetU, offsetV,
+--               linedefIndex, two?, light2?, offsetU2?, offsetV2? }, ... }
+--     (linedefIndex is the wall's source index into map.lines — lets 3-D
+--     picking (SectorPicking3D) identify which linedef a hit wall came from;
+--     two-sided step quads carry two = true, light2/offsetU2/offsetV2 for
+--     the back face; offsetU/offsetV come straight from the sidedef, in
+--     world px, consumed by SectorMeshBuilder's wall UV math)
 local SectorGeometry = {}
 
 local EPS = 1e-6
@@ -120,7 +126,7 @@ function SectorGeometry.Build(map)
 
 	local sidedefs = map.sidedefs
 	local sectors = map.sectors
-	for _, L in ipairs(map.lines) do
+	for li, L in ipairs(map.lines) do
 		local fSd = sidedefs[L.front]
 		local fSec = sectors[fSd.sector]
 		if not L.twoSided then
@@ -129,6 +135,8 @@ function SectorGeometry.Build(map)
 				z0 = fSec.floorZ, z1 = fSec.ceilZ,
 				tex = fSd.midTex,
 				light = fSec.light or 1,
+				offsetU = fSd.offsetU, offsetV = fSd.offsetV,
+				linedefIndex = li,
 			}
 		else
 			local bSd = sidedefs[L.back]
@@ -147,6 +155,9 @@ function SectorGeometry.Build(map)
 					two = true,
 					light  = fSec.light or 1,
 					light2 = bSec.light or 1,
+					offsetU = fSd.offsetU, offsetV = fSd.offsetV,
+					offsetU2 = bSd.offsetU, offsetV2 = bSd.offsetV,
+					linedefIndex = li,
 				}
 			end
 			if fSec.ceilZ ~= bSec.ceilZ then
@@ -158,12 +169,64 @@ function SectorGeometry.Build(map)
 					two = true,
 					light  = fSec.light or 1,
 					light2 = bSec.light or 1,
+					offsetU = fSd.offsetU, offsetV = fSd.offsetV,
+					offsetU2 = bSd.offsetU, offsetV2 = bSd.offsetV,
+					linedefIndex = li,
 				}
 			end
 		end
 	end
 
 	return out
+end
+
+-- Resolves one compiled decal (map.data.decals[i], already sector-index/
+-- world-space resolved by SectorDocument:Compile — see resolveDecalList
+-- there) to world-space quad corners + a face normal. Matches the wall-quad
+-- convention: 4 corners {mapX, mapY, worldHeightZ} in winding order, and a
+-- (0,0)-(1,1) UV mapping is implied by that corner order (decals stamp their
+-- whole texture once across the quad — no tiling, unlike wall/floor
+-- textures). Returns nil for a degenerate anchor (e.g. a zero-length wall
+-- edge), matching the wall-quad loop's own skip-on-degenerate convention.
+--
+--   surface = "floor" | "ceiling": { sectorIndex, x, y, width, height, rotation, light }
+--   surface = "wall":              { x1, y1, x2, y2, z0, z1, u, v, width, height, light }
+function SectorGeometry.DecalQuad(map, decal)
+	if decal.surface == "wall" then
+		local dx, dy = decal.x2 - decal.x1, decal.y2 - decal.y1
+		local len = math.sqrt(dx * dx + dy * dy)
+		if len < EPS then return nil end
+		local ux, uy = dx / len, dy / len
+		local u0 = decal.u or 0
+		local u1 = u0 + decal.width
+		local v0 = decal.z0 + (decal.v or 0)
+		local v1 = v0 + decal.height
+		local ax, ay = decal.x1 + ux * u0, decal.y1 + uy * u0
+		local bx, by = decal.x1 + ux * u1, decal.y1 + uy * u1
+		return {
+			corners = { { ax, ay, v0 }, { bx, by, v0 }, { bx, by, v1 }, { ax, ay, v1 } },
+			normal = { dy / len, 0, -dx / len },
+		}
+	end
+
+	local sec = map.sectors[decal.sectorIndex]
+	if not sec then return nil end
+	local z = if decal.surface == "floor" then sec.floorZ else sec.ceilZ
+	local rot = math.rad(decal.rotation or 0)
+	local cos, sin = math.cos(rot), math.sin(rot)
+	local hw, hh = decal.width / 2, decal.height / 2
+	local corners = table.create(4)
+	for i, lc in ipairs({ { -hw, -hh }, { hw, -hh }, { hw, hh }, { -hw, hh } }) do
+		corners[i] = {
+			decal.x + lc[1] * cos - lc[2] * sin,
+			decal.y + lc[1] * sin + lc[2] * cos,
+			z,
+		}
+	end
+	return {
+		corners = corners,
+		normal = if decal.surface == "floor" then { 0, 1, 0 } else { 0, -1, 0 },
+	}
 end
 
 return SectorGeometry

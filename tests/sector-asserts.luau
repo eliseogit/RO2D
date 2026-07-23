@@ -1,5 +1,5 @@
 -- Assertions appended to the assembled smoke script. Upvalues available:
--- SectorMapBuilder, SectorMap, SectorRaycaster, FlatData, StepData, GauntletData.
+-- SectorMapBuilder, SectorDocument, SectorMap, SectorRaycaster, FlatData, StepData, GauntletData.
 local failed = false
 local function check(cond, msg)
 	if cond then
@@ -421,6 +421,331 @@ for _, w in ipairs(geoG.walls) do
 	end
 end
 check(pitWalls == 4, "geometry: all 4 pit step quads carry the pit's light on the back face")
+
+-- ============================================================
+-- SectorDocument (editor Phase 1): Compile() must produce output SectorMap.new
+-- accepts identically to an equivalent hand-built SectorMapBuilder map, and
+-- shared vertices must actually be ONE document id (not two coincident ones)
+-- so a live drag moves every sector that references it — the entire reason
+-- this module exists.
+-- ============================================================
+
+-- Equivalence: a room with a pillar hole, built once via SectorMapBuilder and
+-- once via SectorDocument from identical points, must compile to matching
+-- counts and agree on every sampled query.
+local mb = SectorMapBuilder.new("DocEquivMB")
+mb:Sector({
+	floorZ = 0, ceilZ = 16, floorTex = "f", ceilTex = "c", wallTex = "w",
+	points = { {0,0}, {128,0}, {128,128}, {0,128} },
+	holes = { { {48,48}, {80,48}, {80,80}, {48,80} } },
+})
+local mbMap = SectorMap.new(mb:Compile({ spawnX = 16, spawnY = 16 }))
+
+local doc = SectorDocument.new("DocEquivDoc")
+doc:Sector({
+	floorZ = 0, ceilZ = 16, floorTex = "f", ceilTex = "c", wallTex = "w",
+	points = { {0,0}, {128,0}, {128,128}, {0,128} },
+	holes = { { {48,48}, {80,48}, {80,80}, {48,80} } },
+})
+doc:SetSpawn(16, 16)
+local docMap = SectorMap.new(doc:Compile())
+
+check(#docMap.vertices == #mbMap.vertices, "document: vertex count matches an equivalent builder map")
+check(#docMap.lines == #mbMap.lines, "document: linedef count matches an equivalent builder map")
+check(#docMap.sectors == #mbMap.sectors, "document: sector count matches an equivalent builder map")
+check(docMap:GetSectorAt(16, 16) == mbMap:GetSectorAt(16, 16), "document: interior point-in-sector matches")
+check(docMap:GetSectorAt(64, 64) == mbMap:GetSectorAt(64, 64), "document: pillar-interior void matches")
+local ddf, ddc = docMap:GetHeightsAt(16, 16)
+local mbf, mbc = mbMap:GetHeightsAt(16, 16)
+check(ddf == mbf and ddc == mbc, "document: heights match an equivalent builder map")
+
+-- Shared vertex identity: two sectors authored with an identical shared
+-- boundary must resolve to the SAME document vertex ids.
+local doc2 = SectorDocument.new("DocShared")
+local sA = doc2:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+local sB = doc2:Sector({ floorZ = 0, ceilZ = 16, points = { {64,0}, {128,0}, {128,64}, {64,64} } })
+local secA, secB = doc2:GetSector(sA), doc2:GetSector(sB)
+-- A's shared edge is loop[2]->loop[3] = (64,0)->(64,64); B's is loop[1]->loop[4]
+-- = (64,0)->(64,64) (same physical edge, same direction since B was authored
+-- to also wind CCW-from-outside — SectorMapBuilder auto-orients both, but the
+-- document interns purely by coordinate, so matching coordinates weld
+-- regardless of authored winding).
+check(secA.loop[2] == secB.loop[1] and secA.loop[3] == secB.loop[4],
+	"document: sectors sharing a boundary intern the SAME vertex ids")
+local sharedRefs = doc2:VertexRefs(secA.loop[2])
+check(#sharedRefs == 2, "document: a shared vertex is referenced by both sectors")
+
+-- Dragging that shared vertex must move BOTH sectors' compiled geometry.
+local beforeMap = SectorMap.new(doc2:Compile())
+check(beforeMap:GetSectorAt(70, 32) == 2, "document: before the drag, that point belongs to sector B")
+doc2:MoveVertex(secA.loop[2], 96, 0)
+doc2:MoveVertex(secA.loop[3], 96, 64)
+local dragMap = SectorMap.new(doc2:Compile())
+check(dragMap:GetSectorAt(70, 32) == 1,
+	"document: dragging the shared edge grows sector A into former sector-B territory")
+check(dragMap:GetSectorAt(120, 32) == 2,
+	"document: sector B still holds territory unaffected by the drag")
+
+-- Mutators: SetSectorHeights/SetSectorLight/SetSectorTexture/SetEdgeTexture
+-- take effect on the next Compile().
+local doc3 = SectorDocument.new("DocMutate")
+local s1 = doc3:Sector({
+	floorZ = 0, ceilZ = 16, floorTex = "f1", ceilTex = "c1", wallTex = "w1",
+	points = { {0,0}, {64,0}, {64,64}, {0,64} },
+})
+doc3:SetSectorHeights(s1, 4, 20)
+doc3:SetSectorLight(s1, 0.5)
+doc3:SetSectorTexture(s1, "floor", "f2")
+doc3:SetEdgeTexture(s1, 1, "wall", "edgeTex")
+local m3 = doc3:Compile()
+check(m3.sectors[1].floorZ == 4 and m3.sectors[1].ceilZ == 20, "document: SetSectorHeights takes effect")
+check(math.abs(m3.sectors[1].light - 0.5) < 0.001, "document: SetSectorLight takes effect")
+check(m3.sectors[1].floorTex == "f2", "document: SetSectorTexture takes effect")
+check(m3.sidedefs[1].midTex == "edgeTex", "document: SetEdgeTexture overrides the edge's sidedef")
+
+-- Flat entities (objects/emitters/interactables/exits/decals) round-trip
+-- through Compile() with their document id preserved as _docId, so editor
+-- picking can re-associate a compiled entry with its document entity after a
+-- rebuild. Decals additionally resolve sectorId to the compiled sector index
+-- (see the geometry/meshplan decal tests further down for the render path).
+local doc4 = SectorDocument.new("DocFlat")
+local secId4 = doc4:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+local objId = doc4:AddObject({ type = "test_object", x = 10, y = 10 })
+doc4:AddEmitter({ x = 5, y = 5, radius = 4, intensity = 0.8 })
+doc4:AddInteractable({ x = 8, y = 8, dialogue = { "hi" } })
+doc4:AddExit({ x = 1, y = 1, targetMap = "Other", spawnX = 2, spawnY = 2 })
+doc4:AddDecal({ surface = "floor", sectorId = secId4, x = 3, y = 3, width = 8, height = 8, tex = "d" })
+local m4 = doc4:Compile()
+check(#m4.objects == 1 and m4.objects[1]._docId == objId, "document: objects round-trip with _docId")
+check(#m4.emitters == 1 and m4.emitters[1].radius == 4, "document: emitters round-trip")
+check(#m4.interactables == 1 and m4.interactables[1].dialogue[1] == "hi", "document: interactables round-trip")
+check(#m4.exits == 1 and m4.exits[1].targetMap == "Other", "document: exits round-trip")
+check(#m4.decals == 1 and m4.decals[1].tex == "d" and m4.decals[1].sectorIndex == 1,
+	"document: decals round-trip with sectorId resolved to the compiled sector index")
+
+-- ============================================================
+-- offsetU/offsetV wiring (editor Phase 3): a document-authored per-edge
+-- texture offset must survive Compile() into the sidedef, through
+-- SectorGeometry into the wall record, and shift the actual UVs
+-- SectorMeshBuilder emits for that wall's quad. Winding auto-correction may
+-- flip an edge's stored endpoint direction, so the offset wall is found by
+-- its offset value, not an assumed x1/y1/x2/y2 orientation.
+-- ============================================================
+local doc5 = SectorDocument.new("DocOffset")
+local s5 = doc5:Sector({
+	floorZ = 0, ceilZ = 16, floorTex = "f", ceilTex = "c", wallTex = "w",
+	points = { {0,0}, {64,0}, {64,64}, {0,64} },
+})
+doc5:SetEdgeOffset(s5, 1, 16, 8)  -- edge 1: (0,0)->(64,0), shift U one tile, V half a tile
+local m5 = doc5:Compile()
+check(m5.sidedefs[1].offsetU == 16 and m5.sidedefs[1].offsetV == 8,
+	"document: SetEdgeOffset survives Compile() onto the sidedef")
+
+local map5 = SectorMap.new(m5)
+local geo5 = SectorGeometry.Build(map5)
+local offsetWall
+for _, w in ipairs(geo5.walls) do
+	if w.offsetU == 16 then offsetWall = w end
+end
+check(offsetWall ~= nil and offsetWall.offsetV == 8, "geometry: offsetU/offsetV reach the wall record")
+
+-- Compare against an identical, unoffset map to isolate the shift in the
+-- compiled UVs. Both maps author points/winding identically, so their wall
+-- arrays land in the same order — the offset wall is still the first two
+-- triangles of the "w" group in both.
+local doc6 = SectorDocument.new("DocNoOffset")
+doc6:Sector({
+	floorZ = 0, ceilZ = 16, floorTex = "f", ceilTex = "c", wallTex = "w",
+	points = { {0,0}, {64,0}, {64,64}, {0,64} },
+})
+local plan5 = SectorMeshBuilder.BuildPlan(map5)
+local plan6 = SectorMeshBuilder.BuildPlan(SectorMap.new(doc6:Compile()))
+
+local function findWallGroup(plan)
+	for _, g in ipairs(plan.groups) do
+		if g.tex == "w" then return g end
+	end
+	return nil
+end
+local gOff, gBase = findWallGroup(plan5), findWallGroup(plan6)
+check(gOff ~= nil and gBase ~= nil, "meshplan: both maps produced a wall texture group")
+check(math.abs(gOff.uvs[1][1] - (gBase.uvs[1][1] + 1)) < 0.001
+	and math.abs(gOff.uvs[1][2] - (gBase.uvs[1][2] + 0.5)) < 0.001,
+	"meshplan: offsetU/offsetV shift the wall quad's UVs by exactly offset/16")
+
+-- ============================================================
+-- Decal engine capability (editor Phase 3): SectorGeometry.DecalQuad resolves
+-- a compiled decal to exact world-space corners, and SectorMeshBuilder rides
+-- decal triangles into the SAME per-(texture,light) group as co-textured
+-- geometry rather than spending a live EditableMesh per decal.
+-- ============================================================
+
+-- Floor decal, no rotation: a 16x16 quad centered at (32,32) on floorZ 0.
+local docD = SectorDocument.new("DocDecal")
+local secD = docD:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+docD:AddDecal({ surface = "floor", sectorId = secD, x = 32, y = 32, width = 16, height = 16, tex = "d" })
+local mapD = SectorMap.new(docD:Compile())
+local qFloor = SectorGeometry.DecalQuad(mapD, mapD.data.decals[1])
+check(qFloor ~= nil, "decal geometry: floor decal resolves")
+check(math.abs(qFloor.corners[1][1] - 24) < 0.01 and math.abs(qFloor.corners[1][2] - 24) < 0.01
+	and qFloor.corners[1][3] == 0, "decal geometry: floor decal corner 1 at (24,24,floorZ=0)")
+check(math.abs(qFloor.corners[3][1] - 40) < 0.01 and math.abs(qFloor.corners[3][2] - 40) < 0.01,
+	"decal geometry: floor decal corner 3 at (40,40)")
+check(qFloor.normal[1] == 0 and qFloor.normal[2] == 1 and qFloor.normal[3] == 0,
+	"decal geometry: floor decal normal points world +Y")
+
+-- Floor decal, rotated 90 degrees: corner 1 should land where the UNROTATED
+-- corner 2 was, since a 90-degree turn of a square about its center cycles
+-- each corner to the next corner's position.
+local docR = SectorDocument.new("DocDecalRot")
+local secR = docR:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+docR:AddDecal({ surface = "floor", sectorId = secR, x = 32, y = 32, width = 16, height = 16, rotation = 90, tex = "d" })
+local mapR = SectorMap.new(docR:Compile())
+local qRot = SectorGeometry.DecalQuad(mapR, mapR.data.decals[1])
+check(math.abs(qRot.corners[1][1] - 40) < 0.01 and math.abs(qRot.corners[1][2] - 24) < 0.01,
+	"decal geometry: a 90-degree rotation cycles corner 1 to corner 2's original position")
+
+-- Wall decal: anchored to edge 1 (0,0)->(64,0) of a one-sector map, u=8
+-- v=2 width=16 height=8. Document-level edge resolution reads straight from
+-- this document's own vertex/loop data (untouched by the scratch builder's
+-- internal winding correction), so x1/y1/x2/y2 land exactly as authored.
+local docW = SectorDocument.new("DocDecalWall")
+local secW = docW:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+docW:AddDecal({ surface = "wall", sectorId = secW, edgePos = 1, u = 8, v = 2, width = 16, height = 8, tex = "d" })
+local mapW = SectorMap.new(docW:Compile())
+local wallDecal = mapW.data.decals[1]
+check(wallDecal.x1 == 0 and wallDecal.y1 == 0 and wallDecal.x2 == 64 and wallDecal.y2 == 0,
+	"decal geometry: wall decal resolves its edge to exact document-authored endpoints")
+check(wallDecal.z0 == 0 and wallDecal.z1 == 16, "decal geometry: wall decal inherits its sector's floor/ceil heights")
+local qWall = SectorGeometry.DecalQuad(mapW, wallDecal)
+check(math.abs(qWall.corners[1][1] - 8) < 0.01 and qWall.corners[1][3] == 2,
+	"decal geometry: wall decal corner 1 at (u=8, z=floorZ+v=2)")
+check(math.abs(qWall.corners[2][1] - 24) < 0.01 and qWall.corners[3][3] == 10,
+	"decal geometry: wall decal spans u=8..24, z=2..10")
+check(qWall.normal[1] == 0 and qWall.normal[2] == 0 and qWall.normal[3] == -1,
+	"decal geometry: wall decal normal matches the wall-quad convention")
+
+-- Mesh grouping: a floor decal sharing its sector's floor texture must land
+-- in the SAME (texture,light) group as the floor triangles, not a new one —
+-- the whole point of not spending a live EditableMesh per decal.
+local docG = SectorDocument.new("DocDecalGroup")
+local secG = docG:Sector({
+	floorZ = 0, ceilZ = 16, floorTex = "f", ceilTex = "c",
+	points = { {0,0}, {64,0}, {64,64}, {0,64} },
+})
+local planNoDecal = SectorMeshBuilder.BuildPlan(SectorMap.new(docG:Compile()))
+local function findGroup(plan, tex)
+	for _, g in ipairs(plan.groups) do
+		if g.tex == tex then return g end
+	end
+	return nil
+end
+local floorGroupBefore = findGroup(planNoDecal, "f")
+local countBefore = #floorGroupBefore.tris
+local groupCountBefore = #planNoDecal.groups
+
+docG:AddDecal({ surface = "floor", sectorId = secG, x = 32, y = 32, width = 16, height = 16, tex = "f" })
+local planWithDecal = SectorMeshBuilder.BuildPlan(SectorMap.new(docG:Compile()))
+check(#planWithDecal.groups == groupCountBefore,
+	"meshplan: a same-texture decal adds no new group (rides the existing floor group)")
+local floorGroupAfter = findGroup(planWithDecal, "f")
+check(#floorGroupAfter.tris == countBefore + 2,
+	"meshplan: the decal contributes exactly 2 triangles to the shared group")
+
+-- A decal with its OWN unique texture still gets exactly one (small) group,
+-- proving decals aren't silently dropped when they don't share a texture.
+docG:AddDecal({ surface = "floor", sectorId = secG, x = 16, y = 16, width = 8, height = 8, tex = "unique_decal_tex" })
+local planTwoDecals = SectorMeshBuilder.BuildPlan(SectorMap.new(docG:Compile()))
+check(#planTwoDecals.groups == groupCountBefore + 1,
+	"meshplan: a decal with a new texture adds exactly one new group")
+
+-- ============================================================
+-- SectorEditPicking2D (editor Phase 5): pure hit-testing against a live
+-- SectorDocument (no compile needed — sector/vertex/edge picking must work
+-- mid-edit). Vertex ids for a fresh document's first :Sector() call are
+-- deterministic (sector id first, then vertex ids in point order), so exact
+-- ids are asserted directly rather than just "found something".
+-- ============================================================
+local wx0, wy0 = SectorEditPicking2D.ScreenToWorld(100, 50, 2, 40, 20)
+check(wx0 == 120 and wy0 == 60, "picking2d: ScreenToWorld converts canvas px through camera + zoom")
+local sx, sy = SectorEditPicking2D.WorldToScreen(100, 50, 2, 120, 60)
+check(sx == 40 and sy == 20, "picking2d: WorldToScreen is ScreenToWorld's exact inverse")
+
+local docP = SectorDocument.new("DocPicking")
+local secP = docP:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+-- Deterministic ids: secP == 1 (sector allocated first), then vertices 2..5
+-- for the 4 points in authored order.
+local vId, vDist = SectorEditPicking2D.NearestVertex(docP, 0.5, 0.5, 5)
+check(vId == 2 and math.abs(vDist - math.sqrt(0.5)) < 0.001,
+	"picking2d: NearestVertex finds the (0,0) corner (document vertex id 2)")
+check(SectorEditPicking2D.NearestVertex(docP, 32, 32, 5) == nil,
+	"picking2d: NearestVertex finds nothing at the sector's empty center")
+
+local eSector, eHole, ePos, eDist = SectorEditPicking2D.NearestEdge(docP, 32, 0.5, 5)
+check(eSector == secP and eHole == nil and ePos == 1 and math.abs(eDist - 0.5) < 0.001,
+	"picking2d: NearestEdge finds edge 1 (the top edge) of sector 1, addressable by SetEdgeTexture")
+
+check(SectorEditPicking2D.SectorAt(docP, 32, 32) == secP, "picking2d: SectorAt finds the sector at its center")
+check(SectorEditPicking2D.SectorAt(docP, 200, 200) == nil, "picking2d: SectorAt is nil outside every sector")
+
+-- Holes must exclude, not just the outer loop include: a point inside the
+-- outer square but inside the hole is void, matching SectorMap's own rule.
+local docH = SectorDocument.new("DocPickingHole")
+local secH = docH:Sector({
+	floorZ = 0, ceilZ = 16,
+	points = { {0,0}, {128,0}, {128,128}, {0,128} },
+	holes = { { {48,48}, {80,48}, {80,80}, {48,80} } },
+})
+check(SectorEditPicking2D.SectorAt(docH, 16, 16) == secH, "picking2d: SectorAt finds the sector outside the hole")
+check(SectorEditPicking2D.SectorAt(docH, 64, 64) == nil, "picking2d: SectorAt excludes the hole interior")
+
+-- ============================================================
+-- SectorPicking3D (editor Phase 6): pure ray-vs-geometry picking against
+-- compiled SectorGeometry — floor/ceiling triangles and wall quads, without
+-- touching CanQuery on any Roblox instance.
+-- ============================================================
+local doc3d = SectorDocument.new("Doc3DPicking")
+doc3d:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+local map3d = SectorMap.new(doc3d:Compile())
+
+local hitDown = SectorPicking3D.Cast(map3d, 32, 32, 8, 0, 0, -1, 100)
+check(hitDown ~= nil and hitDown.kind == "floor" and math.abs(hitDown.z - 0) < 0.01
+	and math.abs(hitDown.distance - 8) < 0.01,
+	"picking3d: straight-down ray hits the floor at the expected distance")
+
+local hitUp = SectorPicking3D.Cast(map3d, 32, 32, 8, 0, 0, 1, 100)
+check(hitUp ~= nil and hitUp.kind == "ceiling" and math.abs(hitUp.z - 16) < 0.01
+	and math.abs(hitUp.distance - 8) < 0.01,
+	"picking3d: straight-up ray hits the ceiling at the expected distance")
+
+local hitEast = SectorPicking3D.Cast(map3d, 32, 32, 8, 1, 0, 0, 100)
+check(hitEast ~= nil and hitEast.kind == "wall" and math.abs(hitEast.x - 64) < 0.01
+	and math.abs(hitEast.distance - 32) < 0.01,
+	"picking3d: ray toward the east wall hits it at x=64, distance=32")
+
+check(SectorPicking3D.Cast(map3d, 32, 32, 8, 1, 0, 0, 10) == nil,
+	"picking3d: a ray shorter than the distance to the wall finds nothing")
+
+local hitNorth = SectorPicking3D.Cast(map3d, 32, 32, 8, 0, 1, 0, 100)
+check(hitNorth ~= nil and hitNorth.kind == "wall" and math.abs(hitNorth.y - 64) < 0.01,
+	"picking3d: ray toward the south wall hits it at y=64")
+check(hitEast.linedefIndex ~= hitNorth.linedefIndex,
+	"picking3d: two different walls report two different linedefIndex values")
+
+-- ============================================================
+-- Commit-pipeline safety (editor Phase 7): a document mutation that leaves
+-- geometry transiently invalid must fail Compile()+SectorMap.new() inside a
+-- pcall — exactly the mechanism GameManager.commitDocumentEdit relies on to
+-- never blank the world on a bad in-progress edit (a ghost preview never
+-- mutates the document at all; only release does, via this same path).
+-- ============================================================
+local docBad = SectorDocument.new("DocCommitSafety")
+local sBad = docBad:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+local secBad = docBad:GetSector(sBad)
+-- Collapse an edge to zero length by dragging one vertex onto its neighbor.
+docBad:MoveVertex(secBad.loop[1], docBad:GetVertex(secBad.loop[2]))
+local okBadCommit = pcall(function() return SectorMap.new(docBad:Compile()) end)
+check(not okBadCommit, "document: a degenerate mid-edit state fails Compile()+SectorMap.new() inside a pcall")
 
 if failed then
 	error("SECTOR SMOKE TESTS FAILED")

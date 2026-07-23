@@ -1,9 +1,9 @@
 --!native
--- FPController: first-person movement and look controller.
--- Yaw (horizontal look) and pitch (vertical look) are driven by mouse delta.
--- WASD provides forward/back/strafe movement relative to the current yaw angle.
--- Collision uses four-corner checking identical to PlayerController so positions
--- are always valid when switching back to 2-D mode.
+-- FPController: first-person look controller (yaw + pitch from mouse/mobile
+-- delta), plus a Step() with its own four-corner-check movement retained only
+-- for noclip flight (GameManager's flyMode branch, against IsWalkable/collider
+-- stubs — real walk-mode movement and collision belong to SectorMover). UpdateLook
+-- is the piece every FP frame actually uses.
 local UserInputService = game:GetService("UserInputService")
 
 local FPController = {}
@@ -13,17 +13,14 @@ local MOVE_SPEED        = 100    -- px/sec; slightly slower than 2-D (120) for b
 local MOUSE_SENSITIVITY = 0.003  -- radians per pixel of horizontal mouse delta
 local PITCH_SENSITIVITY = 0.003  -- radians per pixel of vertical mouse delta
 local CANVAS_H          = 540    -- used in GetPitchOffset to compute horizon shift in pixels
--- Pitch limit is expressed in canvas pixels (the unit the renderer consumes) and
--- converted to radians for the clamp on _pitchAngle. FPController is the single
--- source of truth for pitch limits; FPRenderer trusts whatever offset it receives.
--- 0.45 (was 0.75): look up/down renders as Y-shear, whose distortion grows with
--- the horizon offset — the range cap IS the distortion control (an effective
--- ~24 degrees against the renderer's vertical focal). Raise it back toward 0.75
--- only if the stretched-world feel at full tilt is acceptable.
+-- Pitch limit is expressed in canvas pixels (a holdover unit from the deleted
+-- software renderer's Y-shear) and converted to radians for the clamp on
+-- _pitchAngle. GetPitchOffset returns that px value; GameManager converts it
+-- back to a true pitch angle (atan(offset / 270)) for the native 3-D camera.
+-- 0.45 sets an effective ~24 degree pitch limit; left as-is post-migration.
 local MAX_PITCH_OFFSET  = CANVAS_H * 0.45
 local MAX_PITCH         = math.atan(MAX_PITCH_OFFSET / (CANVAS_H / 2))
-local RADIUS            = 14     -- collision half-size; close to PlayerController SPRITE_HALF=15
-                                 -- also used as the player half-size on both axes in the sprite AABB
+local RADIUS            = 14     -- flight collision half-size; also the sprite AABB half-size
 
 -- Maps cardinal direction strings to radian angles matching the screen-space convention:
 -- angle=0 faces +X (right), angle=pi/2 faces +Y (down, because Y increases downward).
@@ -88,8 +85,7 @@ local function clear(room, cx, cy, r)
 end
 
 -- Returns true when the RADIUS-half player box at (cx, cy) overlaps no collider AABB.
--- Each collider carries its own half-extents (c.hw, c.hh) and center offset (c.ox, c.oy),
--- matching the 2-D PlayerController check so transitions between modes stay consistent.
+-- Each collider carries its own half-extents (c.hw, c.hh) and center offset (c.ox, c.oy).
 local function noSprite(colliders, cx, cy)
 	if not colliders then return true end
 	for _, c in ipairs(colliders) do

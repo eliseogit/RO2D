@@ -11,13 +11,13 @@
 --     spans have identical endpoints on both sides)
 -- Inner-sector idiom: the pit is a HOLE loop in the platform plus a sector with
 -- the same four points — the welder pairs them into two-sided linedefs.
-local SectorMapBuilder = require(script.Parent.Parent.Core.SectorMapBuilder)
+local SectorDocument = require(script.Parent.Parent.Core.SectorDocument)
 
 local WALL_TEX  = "rbxassetid://92767799073559"
 local FLOOR_TEX = "rbxassetid://120460518749172"
 local CEIL_TEX  = "rbxassetid://92767799073559"
 
-local B = SectorMapBuilder.new("SectorGauntlet")
+local B = SectorDocument.new("SectorGauntlet")
 
 local function sector(floorZ, ceilZ, points, holes)
 	return B:Sector({
@@ -82,7 +82,7 @@ sector(24, 30, { {640, 304}, {672, 304}, {672, 336}, {640, 336} })
 -- 10. High ledge north of the platform: floor 16 above it — jump-only entry.
 sector(40, 72, { {544, 0}, {640, 0}, {640, 32}, {544, 32} })
 
-return B:Compile({
+local compiled = B:Compile({
 	spawnX     = 96,
 	spawnY     = 96,
 	spawnAngle = 0,
@@ -104,3 +104,7 @@ return B:Compile({
 		{ x = 34, y = 96, targetMap = "SectorStep", spawnX = 760, spawnY = 160 },
 	},
 })
+compiled._document = B  -- the live SectorDocument, for the in-game level
+	-- editor — attached to the single returned table (not a second return
+	-- value): Roblox's require() enforces exactly one return value.
+return compiled

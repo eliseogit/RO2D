@@ -6,13 +6,13 @@
 --
 -- Authoring note: the shared boundaries are single full-height edges with
 -- IDENTICAL endpoints in both polygons — the welder's exact-pair requirement.
-local SectorMapBuilder = require(script.Parent.Parent.Core.SectorMapBuilder)
+local SectorDocument = require(script.Parent.Parent.Core.SectorDocument)
 
 local WALL_TEX  = "rbxassetid://92767799073559"
 local FLOOR_TEX = "rbxassetid://120460518749172"
 local CEIL_TEX  = "rbxassetid://92767799073559"
 
-local B = SectorMapBuilder.new("SectorStep")
+local B = SectorDocument.new("SectorStep")
 
 -- A: spawn room, lowest floor.
 B:Sector({
@@ -35,7 +35,7 @@ B:Sector({
 	points = { {544, 32}, {800, 32}, {800, 288}, {544, 288} },
 })
 
-return B:Compile({
+local compiled = B:Compile({
 	spawnX     = 160,
 	spawnY     = 160,
 	spawnAngle = 0,
@@ -54,3 +54,7 @@ return B:Compile({
 		{ x = 798, y = 160, targetMap = "SectorGauntlet", spawnX = 96,   spawnY = 96 },
 	},
 })
+compiled._document = B  -- the live SectorDocument, for the in-game level
+	-- editor — attached to the single returned table (not a second return
+	-- value): Roblox's require() enforces exactly one return value.
+return compiled

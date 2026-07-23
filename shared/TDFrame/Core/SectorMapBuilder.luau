@@ -36,7 +36,8 @@
 --   { 224, 32, wallTex = "...", upperTex = "...", lowerTex = "..." }
 -- wallTex overrides the mid texture on a one-sided edge; upperTex/lowerTex override
 -- the step textures this sector's side shows where a neighbor's ceiling is lower /
--- floor is higher.
+-- floor is higher. offsetU/offsetV (world px) similarly override the sidedef's
+-- texture offset, consumed by SectorMeshBuilder's wall UV math; both default to 0.
 
 local SectorMapBuilder = {}
 SectorMapBuilder.__index = SectorMapBuilder
@@ -99,6 +100,8 @@ local function buildLoop(points, wantNegativeArea)
 			wallTex  = p1.wallTex,
 			upperTex = p1.upperTex,
 			lowerTex = p1.lowerTex,
+			offsetU  = p1.offsetU,
+			offsetV  = p1.offsetV,
 		}
 	end
 	local negative = signedArea2(edges) < 0
@@ -165,8 +168,8 @@ function SectorMapBuilder:Compile(extra)
 			midTex   = edge.wallTex or sectorDef.wallTex,
 			upperTex = edge.upperTex or sectorDef.wallTex,
 			lowerTex = edge.lowerTex or sectorDef.wallTex,
-			offsetU  = 0,
-			offsetV  = 0,
+			offsetU  = edge.offsetU or 0,
+			offsetV  = edge.offsetV or 0,
 		}
 		return #sidedefs
 	end

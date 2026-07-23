@@ -113,16 +113,49 @@ end
 
 -- Wall quad (map px + heights) as two triangles facing `nx, nz` (map-plane
 -- normal mapped to world X/Z). U runs along the wall, V with world height.
-local function addWallQuad(g, x1, y1, x2, y2, z0, z1, nx, nz)
+-- ou/ov (world px, default 0) uniformly shift the whole quad's UVs — the
+-- sidedef's offsetU/offsetV, wired through so editor texture-offset edits are
+-- actually visible in the 3D view.
+local function addWallQuad(g, x1, y1, x2, y2, z0, z1, nx, nz, ou, ov)
 	local a = vertId(g, x1 * SCALE, Y_OFFSET + z0 * SCALE, y1 * SCALE)
 	local b = vertId(g, x2 * SCALE, Y_OFFSET + z0 * SCALE, y2 * SCALE)
 	local c = vertId(g, x2 * SCALE, Y_OFFSET + z1 * SCALE, y2 * SCALE)
 	local d = vertId(g, x1 * SCALE, Y_OFFSET + z1 * SCALE, y1 * SCALE)
 	local dx, dy = x2 - x1, y2 - y1
 	local len = math.sqrt(dx * dx + dy * dy) / TILE_PX  -- U extent in tile repeats
-	local v0, v1t = z0 / TILE_PX, z1 / TILE_PX
-	addTri(g, a, b, c, 0, v0, len, v0, len, v1t, nx, 0, nz)
-	addTri(g, a, c, d, 0, v0, len, v1t, 0, v1t, nx, 0, nz)
+	local u0 = (ou or 0) / TILE_PX
+	local u1 = u0 + len
+	local v0 = z0 / TILE_PX + (ov or 0) / TILE_PX
+	local v1t = z1 / TILE_PX + (ov or 0) / TILE_PX
+	addTri(g, a, b, c, u0, v0, u1, v0, u1, v1t, nx, 0, nz)
+	addTri(g, a, c, d, u0, v0, u1, v1t, u0, v1t, nx, 0, nz)
+end
+
+-- Decal quad: 4 world-space corners (SectorGeometry.DecalQuad's output) land
+-- in the SAME per-(texture,light) group as co-textured wall/floor/ceiling
+-- geometry — decals do NOT get their own live EditableMesh. Roblox currently
+-- caps live EditableMesh instances at 8 per client, and a map's own geometry
+-- already spends one per texture+light combination; "one mesh per decal"
+-- would exhaust that budget after only a few decals. Riding on the existing
+-- per-texture group costs nothing extra when a decal shares a texture already
+-- used on a sector/wall, and only one additional group for a texture that
+-- isn't otherwise used. Nudged a small distance along the surface normal
+-- (DECAL_EPS studs) to avoid z-fighting with the surface it sits on — the
+-- same non-coincidence principle already used for two-sided step quads. UVs
+-- are a plain 0..1 stamp across the quad (decals don't tile).
+local DECAL_EPS = 0.05  -- studs, along the surface normal
+
+local function addDecalQuad(g, corners, normal)
+	local nx, ny, nz = normal[1], normal[2], normal[3]
+	local ids = table.create(4)
+	for i, c in ipairs(corners) do
+		ids[i] = vertId(g,
+			c[1] * SCALE + nx * DECAL_EPS,
+			Y_OFFSET + c[3] * SCALE + ny * DECAL_EPS,
+			c[2] * SCALE + nz * DECAL_EPS)
+	end
+	addTri(g, ids[1], ids[2], ids[3], 0, 0, 1, 0, 1, 1, nx, ny, nz)
+	addTri(g, ids[1], ids[3], ids[4], 0, 0, 1, 1, 0, 1, nx, ny, nz)
 end
 
 function SectorMeshBuilder.BuildPlan(map)
@@ -166,9 +199,21 @@ function SectorMeshBuilder.BuildPlan(map)
 		if len < 1e-6 or w.z1 <= w.z0 then continue end
 		local nx, nz = dy / len, -dx / len
 		-- Each face lights from the sector it faces into.
-		addWallQuad(groupFor(plan, w.tex, w.light), w.x1, w.y1, w.x2, w.y2, w.z0, w.z1, nx, nz)
+		addWallQuad(groupFor(plan, w.tex, w.light), w.x1, w.y1, w.x2, w.y2, w.z0, w.z1, nx, nz, w.offsetU, w.offsetV)
 		if w.two then
-			addWallQuad(groupFor(plan, w.tex, w.light2), w.x2, w.y2, w.x1, w.y1, w.z0, w.z1, -nx, -nz)
+			addWallQuad(groupFor(plan, w.tex, w.light2), w.x2, w.y2, w.x1, w.y1, w.z0, w.z1, -nx, -nz, w.offsetU2, w.offsetV2)
+		end
+	end
+
+	-- Decals: stamped quads riding in the same per-texture groups as the
+	-- geometry they sit on (see addDecalQuad's header note on the live
+	-- EditableMesh instance budget).
+	if map.data.decals then
+		for _, d in ipairs(map.data.decals) do
+			local q = SectorGeometry.DecalQuad(map, d)
+			if q then
+				addDecalQuad(groupFor(plan, d.tex, d.light or 1), q.corners, q.normal)
+			end
 		end
 	end
 

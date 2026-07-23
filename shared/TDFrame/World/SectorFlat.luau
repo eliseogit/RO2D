@@ -8,7 +8,7 @@
 -- tiles c0..c1 x r0..r1 -> px rect ((c0-1)*16, (r0-1)*16) to (c1*16, r1*16).
 -- The border wall ring occupies the outermost tile row/col, so the floor outline
 -- is (16, 16)-(1904, 528).
-local SectorMapBuilder = require(script.Parent.Parent.Core.SectorMapBuilder)
+local SectorDocument = require(script.Parent.Parent.Core.SectorDocument)
 
 local WALL_TEX  = "rbxassetid://92767799073559"   -- TileTypes[2] wall texture
 local FLOOR_TEX = "rbxassetid://120460518749172"  -- TileTypes[1] floor texture
@@ -19,7 +19,7 @@ local function rect(x0, y0, x1, y1)
 	return { {x0, y0}, {x1, y0}, {x1, y1}, {x0, y1} }
 end
 
-local B = SectorMapBuilder.new("SectorFlat")
+local B = SectorDocument.new("SectorFlat")
 
 B:Sector({
 	floorZ = 0, ceilZ = 16,
@@ -39,7 +39,7 @@ B:Sector({
 	},
 })
 
-return B:Compile({
+local compiled = B:Compile({
 	spawnX     = 480,
 	spawnY     = 272,
 	spawnAngle = 0,  -- radians; 0 faces +X, matching FPController's convention
@@ -51,3 +51,7 @@ return B:Compile({
 		{ x = 480, y = 24, dialogue = { "The old Room01, for those who know :)", "Please speed I need this" } },
 	},
 })
+compiled._document = B  -- the live SectorDocument, for the in-game level
+	-- editor — attached to the single returned table (not a second return
+	-- value): Roblox's require() enforces exactly one return value.
+return compiled

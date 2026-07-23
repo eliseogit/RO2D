@@ -21,6 +21,12 @@ trap 'rm -f "$OUT"' EXIT
 	echo 'local SectorMapBuilder = (function()'
 	grep -v '^--!' "$TD/Core/SectorMapBuilder.luau"
 	echo 'end)()'
+	echo 'local SectorDocument = (function()'
+	grep -v "require(script" "$TD/Core/SectorDocument.luau"
+	echo 'end)()'
+	echo 'local SectorEditPicking2D = (function()'
+	cat "$TD/Core/SectorEditPicking2D.luau"
+	echo 'end)()'
 	echo 'local SectorMap = (function()'
 	grep -v '^--!' "$TD/Core/SectorMap.luau"
 	echo 'end)()'
@@ -29,6 +35,9 @@ trap 'rm -f "$OUT"' EXIT
 	echo 'end)()'
 	echo 'local SectorGeometry = (function()'
 	grep -v '^--!' "$TD/Core/SectorGeometry.luau"
+	echo 'end)()'
+	echo 'local SectorPicking3D = (function()'
+	grep -v "require(script" "$TD/Core/SectorPicking3D.luau"
 	echo 'end)()'
 	echo 'local SectorWorldBuilder = (function()'
 	grep -v "require(script" "$TD/Core/SectorWorldBuilder.luau"
@@ -40,13 +49,13 @@ trap 'rm -f "$OUT"' EXIT
 	grep -v '^--!' "$TD/Core/SectorRaycaster.luau"
 	echo 'end)()'
 	echo 'local FlatData = (function()'
-	grep -v 'SectorMapBuilder = require' "$TD/World/SectorFlat.luau"
+	grep -v 'SectorDocument = require' "$TD/World/SectorFlat.luau"
 	echo 'end)()'
 	echo 'local StepData = (function()'
-	grep -v 'SectorMapBuilder = require' "$TD/World/SectorStep.luau"
+	grep -v 'SectorDocument = require' "$TD/World/SectorStep.luau"
 	echo 'end)()'
 	echo 'local GauntletData = (function()'
-	grep -v 'SectorMapBuilder = require' "$TD/World/SectorGauntlet.luau"
+	grep -v 'SectorDocument = require' "$TD/World/SectorGauntlet.luau"
 	echo 'end)()'
 	cat "$ROOT/tests/sector-asserts.luau"
 } > "$OUT"

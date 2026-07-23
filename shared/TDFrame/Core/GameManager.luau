@@ -3,14 +3,17 @@
 -- drives the single Heartbeat game loop. Nothing else should own the game loop
 -- or create top-level instances.
 --
--- Post-deletion shape (roadmap step 2): the world is a sector map compiled to
--- EditableMesh geometry (SectorMeshBuilder, wedge fallback), viewed through a
--- Scriptable camera, moved by SectorMover, with sprites as SectorBillboards.
--- The software column renderer and the tile 2-D world are gone — see the
--- "snapshot/scrapped" archive or git history before the deletion commit.
+-- The world is a sector map compiled to EditableMesh geometry (SectorMeshBuilder,
+-- wedge fallback), viewed through a Scriptable camera, moved by SectorMover, with
+-- sprites as SectorBillboards. The software column renderer and the tile 2-D
+-- world are gone — see the "snapshot/scrapped" archive or git history before the
+-- deletion commit.
 --
--- Not yet wired (roadmap): sector lights/emitters as real lights (step 3),
--- interaction/dialogue/map exits (step 4), remote-player rendering (step 5).
+-- Dual view (native): "topdown" (canvas UI, SectorTopDown) <-> "fp" (compiled
+-- 3-D world, Scriptable camera), G-switched, one SectorMover driving both.
+-- Lighting (sector lights/emitters), interaction/dialogue/map exits, and
+-- remote-player rendering are all wired; see sector-engine-migration.md for
+-- what's still open.
 local RunService       = game:GetService("RunService")
 local TweenService     = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
@@ -32,15 +35,23 @@ local SectorWorldBuilder = require(TDFrame.Core.SectorWorldBuilder)
 local SectorMeshBuilder  = require(TDFrame.Core.SectorMeshBuilder)
 local SectorBillboards   = require(TDFrame.Core.SectorBillboards)
 local SectorTopDown      = require(TDFrame.Core.SectorTopDown)
+local SectorEditOverlay  = require(TDFrame.Core.SectorEditOverlay)
+local SectorPicking3D    = require(TDFrame.Core.SectorPicking3D)
+local SectorEditPanel    = require(TDFrame.Core.SectorEditPanel)
 local DialogueBox        = require(TDFrame.Core.DialogueBox)
 local InteractionHandler = require(TDFrame.Core.InteractionHandler)
 local Sprites            = require(TDFrame.Config.Sprites)
 local LightingConfig     = require(TDFrame.Config.LightingConfig)
 local Multiplayer        = require(TDFrame.Config.Multiplayer)
 local PlayerAnimations   = require(TDFrame.Player.PlayerAnimations)
-local SectorFlat         = require(TDFrame.World.SectorFlat)
-local SectorStep         = require(TDFrame.World.SectorStep)
-local SectorGauntlet     = require(TDFrame.World.SectorGauntlet)
+-- Each world module returns its compiled map data with an extra `_document`
+-- field attached — the live SectorDocument it came from, kept around for the
+-- in-game level editor (needs the live document to edit, not just its
+-- one-shot compiled output). Not a second require() return value: Roblox
+-- enforces exactly one return value per ModuleScript.
+local SectorFlat     = require(TDFrame.World.SectorFlat)
+local SectorStep     = require(TDFrame.World.SectorStep)
+local SectorGauntlet = require(TDFrame.World.SectorGauntlet)
 -- Client-only module (StarterPlayerScripts.Client.TDFrame, replicated to
 -- PlayerScripts). GameManager is required from init.client.luau, so LocalPlayer
 -- is valid here.
@@ -161,14 +172,23 @@ function GameManager.Init()
 	-- attributable to a specific build.
 	print("[TDFrame] native engine build 2026-07-19a")
 
+	-- The level editor is an in-game mode, not a Studio plugin, so it must be
+	-- structurally absent from a published game rather than merely hidden.
+	-- IS_STUDIO gates BOTH the "editing" state's registration below AND the
+	-- B keybind that enters it — registration alone isn't enough, since
+	-- GameStateMachine:Enter() sets _current even for an unregistered name,
+	-- which would silently freeze onUpdate forever if B fired in a live
+	-- game with no matching registration.
+	local IS_STUDIO = RunService:IsStudio()
+
 	-- 1. UI shell: the canvas hosts the title/pause/fade UI. It is HIDDEN
 	-- while playing — the native 3-D viewport is the game view.
 	local renderer  = Renderer.new()
 	local screenGui = renderer.ScreenGui
 	local canvas    = renderer:GetCanvas()
 
-	-- 2. Multiplayer plumbing (opt-in). Tracking and position broadcast stay
-	-- warm; remote players RENDER from roadmap step 5.
+	-- 2. Multiplayer plumbing (opt-in): tracking, position broadcast, and
+	-- rendering (folded into both views via combineStates below).
 	local MP_ENABLED = Multiplayer.Enabled
 	local remotes
 	local remoteEntityManager
@@ -214,11 +234,16 @@ function GameManager.Init()
 
 	-- 3. Sector maps: compile through the loud validator at boot. A broken map
 	-- warns and drops out of the rotation instead of killing the client.
+	-- mapDocuments[i] is the live SectorDocument sectorMaps[i] compiled from
+	-- (read off mapData._document — see the requires above), kept alongside
+	-- for the level editor, indexed identically to sectorMaps.
 	local sectorMaps = {}
+	local mapDocuments = {}
 	for _, mapData in ipairs({ SectorFlat, SectorStep, SectorGauntlet }) do
 		local ok, result = pcall(SectorMap.new, mapData)
 		if ok then
 			sectorMaps[#sectorMaps + 1] = result
+			mapDocuments[#sectorMaps] = mapData._document
 			print(string.format(
 				"[TDFrame] sector map %s: %d sectors, %d linedefs, %d vertices",
 				result.name, #result.sectors, #result.lines, #result.vertices))
@@ -236,6 +261,10 @@ function GameManager.Init()
 	for i, m in ipairs(sectorMaps) do
 		mapsByName[m.name] = i
 	end
+	-- The live SectorDocument backing currentMap — kept in lockstep by
+	-- enterMap below (derived from map.name, not mapIndex, so it's correct
+	-- regardless of whether the caller already updated mapIndex first).
+	local currentDocument = mapDocuments[mapIndex]
 
 	-- Map debug viewer parents to the ScreenGui (NOT the canvas) so the M key
 	-- works over the native viewport while the canvas is hidden.
@@ -260,6 +289,20 @@ function GameManager.Init()
 	local spriteManager = SpriteManager.new(Sprites)
 	-- The 2-D presentation lives on the canvas (visible in top-down mode).
 	local topDown = SectorTopDown.new(canvas)
+	-- commitDocumentEdit is assigned much later (once enterMap/buildWorld
+	-- exist), but editOverlay needs to invoke it on every drag release from
+	-- day one — the wrapper closure captures the local as an upvalue BY
+	-- REFERENCE, so it correctly sees the real function once assigned below,
+	-- unlike passing the (currently nil) local directly.
+	local commitDocumentEdit
+	-- Level editor's top-down camera/vector overlay (Studio-only mode; see
+	-- IS_STUDIO). Harmless to always construct — it only ever shows/reacts
+	-- to input once "editing" state's onEnter calls :Show(), which only
+	-- happens when IS_STUDIO gated the state into existing at all.
+	local editOverlay = SectorEditOverlay.new(canvas, topDown, function() commitDocumentEdit() end)
+	-- Property panel for whatever editOverlay currently has selected (same
+	-- deferred-upvalue reasoning as editOverlay's own onCommit above).
+	local editPanel = SectorEditPanel.new(canvas, function() commitDocumentEdit() end)
 
 	-- Dialogue lives on the ScreenGui so it renders over BOTH views (the canvas
 	-- is hidden in first person). Constructed early; wired to the interaction
@@ -284,6 +327,7 @@ function GameManager.Init()
 	local EYE_PX = 8        -- eye height above the feet, px
 	local WALK_SPEED = 100  -- px/s in first person
 	local WALK_SPEED_2D = 120  -- px/s in top-down (the old 2-D game's speed)
+	local EDIT_PICK_MAX_DIST = 600  -- px (37.5 tiles); how far 3-D edit-mode picking reaches
 	local flyMode = false   -- F toggles noclip flight (first person only)
 	local jumpHeld = false  -- Space edge detection
 
@@ -438,10 +482,28 @@ function GameManager.Init()
 		canvas.Visible = true
 	end
 
+	-- 2-D lighting inputs: the live config plus the map's emitters (radius
+	-- authored in tiles, the overlay works in px). Shared by enterMap and the
+	-- edit-commit pipeline (Phase 7) — both need to re-derive this whenever
+	-- the active map's compiled data changes.
+	local function prepareEmitters(mapData)
+		if not mapData.emitters then return nil end
+		local prepared = {}
+		for _, e in ipairs(mapData.emitters) do
+			prepared[#prepared + 1] = {
+				x = e.x, y = e.y,
+				radiusPx  = (e.radius or 6) * 16,
+				intensity = e.intensity or 1,
+			}
+		end
+		return prepared
+	end
+
 	-- Loads `map` as the active world: physics, sprites, the 2-D raster, and —
 	-- when the FP view is live — the compiled geometry and billboards.
 	local function enterMap(map)
 		currentMap = map
+		currentDocument = mapDocuments[mapsByName[map.name]]
 		mover = SectorMover.new(map)
 		mover:Teleport(map.data.spawnX or 0, map.data.spawnY or 0)
 		look:SetPosition(mover:GetPosition())
@@ -450,20 +512,7 @@ function GameManager.Init()
 		spriteManager:LoadRoom(map.data)
 		mover:SetColliders(spriteManager:GetColliders())
 		topDown:LoadMap(map)
-		-- 2-D lighting inputs: the live config plus the map's emitters (radius
-		-- authored in tiles, the overlay works in px).
-		local prepared = nil
-		if map.data.emitters then
-			prepared = {}
-			for _, e in ipairs(map.data.emitters) do
-				prepared[#prepared + 1] = {
-					x = e.x, y = e.y,
-					radiusPx  = (e.radius or 6) * 16,
-					intensity = e.intensity or 1,
-				}
-			end
-		end
-		topDown:SetLighting(lightingCfg, prepared)
+		topDown:SetLighting(lightingCfg, prepareEmitters(map.data))
 		if worldFolder then
 			worldFolder:Destroy()
 			worldFolder = nil
@@ -486,6 +535,49 @@ function GameManager.Init()
 			interactionHandler:SetRoom(map.data)
 		end
 		print("[TDFrame] map: " .. map.name)
+	end
+
+	-- Recompiles currentDocument and, only if that succeeds, rebuilds both
+	-- views around the new map — the level editor's live-edit commit point
+	-- (vertex drag release, property panel field commit, etc.). Wrapped in
+	-- pcall: a transiently-invalid document (an open loop mid-drag, two
+	-- sectors briefly overlapping) must fail SAFELY, leaving the last-good
+	-- currentMap/worldFolder/topDown raster completely untouched — nothing
+	-- here is reassigned until compile+validate has already succeeded,
+	-- mirroring buildWorld's existing pcall-fallback philosophy. Unlike
+	-- enterMap, this does NOT reset spawn/teleport the player, reload sprites,
+	-- or reset MP room membership — only geometry/lighting actually needs to
+	-- change on a routine edit; SectorMover's map reference has no setter, so
+	-- it's recreated at the SAME position (not spawn) to stay valid against
+	-- the new SectorMap instance.
+	commitDocumentEdit = function()
+		local ok, result = pcall(function()
+			return SectorMap.new(currentDocument:Compile())
+		end)
+		if not ok then
+			warn("[TDFrame] edit commit failed validation, keeping the last good map: " .. tostring(result))
+			return
+		end
+		currentMap = result
+
+		local px, py = mover:GetPosition()
+		local pz = mover:GetZ()
+		mover = SectorMover.new(currentMap)
+		mover:Teleport(px, py, pz)
+		mover:SetColliders(spriteManager:GetColliders())
+		if interactionHandler then
+			interactionHandler:SetRoom(currentMap.data)
+		end
+
+		topDown:LoadMap(currentMap)
+		topDown:SetLighting(lightingCfg, prepareEmitters(currentMap.data))
+
+		if fpActive then
+			if worldFolder then
+				worldFolder:Destroy()
+			end
+			worldFolder = buildWorld(currentMap)
+		end
 	end
 
 	-- 7. UI: fade overlay, title screen, pause screen.
@@ -564,6 +656,73 @@ function GameManager.Init()
 	resumeLabel.ZIndex                 = 86
 	resumeLabel.Parent                 = pauseFrame
 
+	-- Level editor chrome (Studio-only mode, see IS_STUDIO above). Parented to
+	-- screenGui, not canvas, so it stays visible/usable in both FP (canvas
+	-- hidden) and top-down — same reasoning as SectorMapViewer/DialogueBox/
+	-- MobileControls. Just a presence banner for now; the property panel and
+	-- picking overlays land in later phases.
+	local editorBanner = Instance.new("TextLabel")
+	editorBanner.Size                   = UDim2.fromScale(0.3, 0.05)
+	editorBanner.Position               = UDim2.fromScale(0.02, 0.02)
+	editorBanner.BackgroundColor3       = Color3.fromRGB(20, 20, 25)
+	editorBanner.BackgroundTransparency = 0.2
+	editorBanner.BorderSizePixel        = 0
+	editorBanner.TextColor3             = Color3.fromRGB(255, 210, 90)
+	editorBanner.Font                   = Enum.Font.Code
+	editorBanner.TextSize               = 14
+	editorBanner.TextXAlignment          = Enum.TextXAlignment.Left
+	editorBanner.Text                   = "  EDITING MODE — B to exit"
+	editorBanner.ZIndex                 = 70
+	editorBanner.Visible                = false
+	editorBanner.Parent                 = screenGui
+
+	-- 3-D editing selection feedback (Studio-only mode). Coarse by design: a
+	-- SelectionBox around the whole per-texture mesh GROUP the hit belongs to
+	-- (compiled geometry isn't addressable more precisely than that — see
+	-- meshPartNameForHit below), an exact marker at the true hit point, and
+	-- editorBanner's own text naming precisely what's targeted. Reused across
+	-- frames rather than recreated (SelectionBox best practice — retarget
+	-- Adornee, don't Instance.new per frame).
+	local editSelectionBox = Instance.new("SelectionBox")
+	editSelectionBox.Color3 = Color3.fromRGB(255, 210, 90)
+	editSelectionBox.LineThickness = 0.05
+	editSelectionBox.Parent = workspace
+
+	local editMarker = Instance.new("Part")
+	editMarker.Name = "EditMarker"
+	editMarker.Shape = Enum.PartType.Ball
+	editMarker.Size = Vector3.new(1, 1, 1)
+	editMarker.Anchored = true
+	editMarker.CanCollide = false
+	editMarker.CanQuery = false
+	editMarker.CanTouch = false
+	editMarker.CastShadow = false
+	editMarker.Color = Color3.fromRGB(255, 210, 90)
+	editMarker.Material = Enum.Material.Neon
+	editMarker.Transparency = 1  -- hidden until a pick lands
+	editMarker.Parent = workspace
+
+	-- Coarse mesh-group lookup for a SectorPicking3D hit: SectorMeshBuilder
+	-- names each compiled Part "SectorMesh_<texture>" (grouped by texture+
+	-- light — see its own header note), so two different light levels
+	-- sharing a texture can collide on this name; FindFirstChild then picks
+	-- whichever comes first. Accepted imprecision for the v1 coarse
+	-- highlight (see the plan's Phase 6 tradeoff) — exact per-face selection
+	-- needs mesh un-batching, deferred to the future Phase 9.
+	local function meshPartNameForHit(map, hit)
+		local tex
+		if hit.kind == "floor" then
+			tex = map.sectors[hit.sectorIndex].floorTex
+		elseif hit.kind == "ceiling" then
+			tex = map.sectors[hit.sectorIndex].ceilTex
+		else
+			local L = map.lines[hit.linedefIndex]
+			local sd = map.sidedefs[L.front]
+			tex = sd.midTex or sd.lowerTex or sd.upperTex
+		end
+		return "SectorMesh_" .. (tex or "untextured")
+	end
+
 	-- 8. Interaction: the tile-era handler works on sector maps unchanged (its
 	-- "one tile ahead" checks are plain pixel math; map.data carries the same
 	-- interactables/exits shapes). It binds Z/Return/E itself. Adapters bridge
@@ -637,8 +796,9 @@ function GameManager.Init()
 			exitFpView()
 			-- The compiled world is torn down on exit and rebuilt on re-entry;
 			-- mesh compiles are fast enough that pause round-trips are fine.
-			-- The topDown container stays visible so the pause overlay sits on
-			-- the 2-D world, like the old game.
+			-- Pausing from top-down leaves the topDown container visible, so the
+			-- pause overlay sits on the 2-D world (like the old game); pausing
+			-- from FP shows it over a blank canvas instead — accepted jank.
 			if worldFolder then
 				worldFolder:Destroy()
 				worldFolder = nil
@@ -763,8 +923,7 @@ function GameManager.Init()
 				billboards:Update(resolveViewAngles(statesFp, px, py))
 			end
 
-			-- Multiplayer: track remotes and broadcast our position (rendering
-			-- of remote players arrives with step 5).
+			-- Multiplayer: track remotes and broadcast our position.
 			if MP_ENABLED then
 				remoteEntityManager:Update(dt)
 				local moving = inputHandler:GetMoveVector() ~= Vector2.zero
@@ -787,6 +946,112 @@ function GameManager.Init()
 		end,
 	})
 
+	-- Level editor: entered/exited exactly like "playing" <-> "paused" today
+	-- (GameStateMachine always fires the old state's onExit before the new
+	-- state's onEnter, so this is a full world teardown/rebuild round-trip,
+	-- same cost as a pause toggle — already established as fast enough).
+	-- onEnter mirrors "playing"'s view setup so editing picks up whichever
+	-- view (topdown/fp) was active; onUpdate is a placeholder until picking/
+	-- camera-override land in later phases. Registered only in Studio — see
+	-- IS_STUDIO's note on why the B keybind below ALSO needs its own gate.
+	if IS_STUDIO then
+		stateMachine:Register("editing", {
+			onEnter = function()
+				if viewMode == "fp" then
+					-- Editing always free-flies in FP — walk physics don't
+					-- make sense while placing/moving geometry.
+					flyMode = true
+					enterFpView()
+				else
+					-- editOverlay owns the whole top-down editing view now
+					-- (own black background + grid, no dependency on the
+					-- gameplay raster — see its header note on why layering
+					-- on top of topDown never actually worked), so the normal
+					-- raster is hidden rather than shown.
+					topDown:Hide()
+				end
+				editorBanner.Visible = true
+				editorBanner.Text = "  EDITING MODE — B to exit"  -- clear any stale pick text from a prior FP session
+				editOverlay:Show(currentDocument)
+				editPanel:SetDocument(currentDocument)
+			end,
+			onExit = function()
+				if viewMode == "fp" and flyMode then
+					-- Ground the mover under the flight position, same
+					-- flight-to-walk handoff the F/G handlers already use —
+					-- flying is an editing-only affordance, not something
+					-- that should persist back into normal play.
+					flyMode = false
+					local px, py = look:GetPosition()
+					mover:Teleport(px, py, eyeZ * 16 - EYE_PX)
+				end
+				exitFpView()
+				if worldFolder then
+					worldFolder:Destroy()
+					worldFolder = nil
+				end
+				if billboards then
+					billboards:Destroy()
+					billboards = nil
+				end
+				editorBanner.Visible = false
+				editOverlay:Hide()
+				editPanel:Update(nil)
+				editSelectionBox.Adornee = nil
+				editMarker.Transparency = 1
+			end,
+			onUpdate = function(dt)
+				editOverlay:Update(dt, mover:GetPosition())
+
+				if viewMode ~= "fp" then
+					editPanel:Update(editOverlay:GetSelection())
+					editSelectionBox.Adornee = nil
+					editMarker.Transparency = 1
+					return
+				end
+				editPanel:Update(nil)  -- panel edits 2-D-addressable entities only; hidden in FP (see its own header note)
+
+				-- Free-fly navigation: same yaw/pitch + WASD-plane + Space/
+				-- Shift up-down as the F-key noclip flight in "playing" — no
+				-- walk-mode branch here, editing is always flying.
+				local spaceDown = UserInputService:IsKeyDown(Enum.KeyCode.Space)
+				local fly = 0
+				if spaceDown then fly += 1 end
+				if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then fly -= 1 end
+				eyeZ += fly * 4 * dt
+				look:Step(dt, inputHandler)
+
+				local px, py = look:GetPosition()
+				local angle  = look:GetAngle()
+				local pitch  = look:GetPitchOffset()
+				local pitchRad = math.atan(pitch / 270)
+				local cp = math.cos(pitchRad)
+				local dir = Vector3.new(math.cos(angle) * cp, -math.sin(pitchRad), math.sin(angle) * cp)
+				local pos = SectorWorldBuilder.ToWorld(px, py, eyeZ * 16)
+				workspace.CurrentCamera.CFrame = CFrame.lookAt(pos, pos + dir)
+
+				-- Picking: same ray, in MAP-space (dir's axes permuted back —
+				-- see SectorPicking3D's header on why this matches the world
+				-- dir above component-for-component).
+				local hit = SectorPicking3D.Cast(currentMap, px, py, eyeZ * 16, dir.X, dir.Z, dir.Y, EDIT_PICK_MAX_DIST)
+				if hit then
+					local part = worldFolder and worldFolder:FindFirstChild(meshPartNameForHit(currentMap, hit))
+					editSelectionBox.Adornee = part
+					editMarker.Transparency = 0
+					editMarker.CFrame = CFrame.new(SectorWorldBuilder.ToWorld(hit.x, hit.y, hit.z))
+					local what = if hit.kind == "wall"
+						then string.format("wall (linedef %d)", hit.linedefIndex)
+						else string.format("sector %d · %s", hit.sectorIndex, hit.kind)
+					editorBanner.Text = string.format("  EDITING MODE — %s — B to exit", what)
+				else
+					editSelectionBox.Adornee = nil
+					editMarker.Transparency = 1
+					editorBanner.Text = "  EDITING MODE — B to exit"
+				end
+			end,
+		})
+	end
+
 	-- 9. Boot flow + keybinds.
 	playButton.Activated:Connect(function()
 		if stateMachine:GetCurrent() ~= "title" then return end
@@ -807,16 +1072,32 @@ function GameManager.Init()
 			elseif cur == "paused" then
 				stateMachine:Enter("playing")
 			end
+		elseif input.KeyCode == Enum.KeyCode.B and IS_STUDIO then
+			-- Level editor toggle (Studio-only; see IS_STUDIO). B, not Tab —
+			-- Tab is Roblox's own default leaderboard-toggle keybind at the
+			-- client level and fires regardless of what this handler does,
+			-- so it can never be repurposed for something else. Bare
+			-- state-name check, not IS_STUDIO here too — "editing" was never
+			-- registered outside Studio, so this branch itself already can't
+			-- fire there (the `and IS_STUDIO` above is what guarantees that).
+			if cur == "playing" then
+				stateMachine:Enter("editing")
+			elseif cur == "editing" then
+				stateMachine:Enter("playing")
+			end
 		elseif input.KeyCode == Enum.KeyCode.G then
 			-- THE framework switch: 2-D top-down <-> first person, in place.
 			-- One mover drives both views, so only facing needs translating.
-			if cur == "playing" then
+			if cur == "playing" or cur == "editing" then
 				if viewMode == "topdown" then
 					viewMode = "fp"
 					look:SetPosition(mover:GetPosition())
 					look:SetFacingFromString(facing2d)
 					eyeZ = mover:GetEyeZ() / 16
-					flyMode = false
+					-- Editing always free-flies in FP (there's nothing to walk
+					-- on while placing/moving geometry); normal play starts
+					-- walking, as before.
+					flyMode = cur == "editing"
 					interactionHandler:SetFacingProvider(look)
 					enterFpView()
 				else

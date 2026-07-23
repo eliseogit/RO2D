@@ -34,6 +34,7 @@ local CAM_LERP   = 8     -- camera exponential follow rate (old CameraController
 local PLAYER_PX  = 32    -- player sprite display size (old 2-tile footprint)
 local PLAYER_Z   = 10    -- old ZIndex convention: player above Y-sorted sprites' base
 local SPRITE_Z   = 5     -- sprite base ZIndex; + world row for Y-sorting
+local DECAL_Z    = 2     -- above the world raster (1), below sprites/player (5+)
 -- Floor-height shade ramp: lowest floor 0.75, highest 1.0 — subtle enough to
 -- keep the flat-2D look, strong enough that steps read. (New vs the old game,
 -- which had no heights to show.)
@@ -78,6 +79,7 @@ function SectorTopDown.new(canvas)
 		_camY      = 0,
 		_slices    = {},  -- EditableImages + labels for the world raster
 		_spriteSlots = {},  -- state.id -> ImageLabel
+		_decalSlots  = {},  -- decal._docId -> ImageLabel (floor/ceiling only; static per map, built once in LoadMap)
 		_player      = nil, -- the local player's ImageLabel
 		_animTimer   = 0,
 		_gen         = 0,   -- LoadMap generation guard for the async raster
@@ -87,6 +89,8 @@ function SectorTopDown.new(canvas)
 		_ovScratch = table.create(math.floor((OV_W - 1) / OV_STRIDE) + 2, 0),
 		_lightCfg  = nil,  -- SetLighting; nil = no overlay (full bright)
 		_emitters  = nil,  -- prepared { x, y, radiusPx, intensity } list
+		_texCache   = {},  -- session-scoped (survives LoadMap) — see buildRaster's note
+		_shadeCache = {},  -- session-scoped (survives LoadMap) — see buildRaster's note
 	}, SectorTopDown)
 end
 
@@ -153,8 +157,13 @@ local function buildRaster(self, map, gen)
 	local mapH = bounds.Max.Y - minY
 
 	-- Texture set: per-sector floors + the void/wall fill (first one-sided
-	-- sidedef's texture — the dominant wall look of the map).
-	local texCache = {}
+	-- sidedef's texture — the dominant wall look of the map). texCache lives
+	-- on self (session-scoped, not call-local): repeated commits during one
+	-- editing session reuse already-decoded textures instead of re-fetching
+	-- from AssetService on every recompile. A texture already seen for any
+	-- map this session stays warm; it's keyed by texture id, so this is safe
+	-- across map switches too.
+	local texCache = self._texCache
 	local function textureFor(texId, fallback)
 		if texId and texCache[texId] == nil then
 			texCache[texId] = fetchTexture(texId) or false
@@ -181,7 +190,11 @@ local function buildRaster(self, map, gen)
 	end
 	local invRange = if maxF > minF then 1 / (maxF - minF) else 0
 
-	local shadeCache = {}
+	-- Also session-scoped (on self, not call-local): keyed by (texture,
+	-- quantized shade byte), a pure function of those two things regardless
+	-- of which map's floor range produced that shade value, so reuse across
+	-- maps/recompiles is safe as well as fast.
+	local shadeCache = self._shadeCache
 	if gen ~= self._gen then return end
 
 	-- Slice grid over the map rect.
@@ -264,7 +277,9 @@ local function buildRaster(self, map, gen)
 end
 
 -- Loads a map: resets the container, kicks the async raster, rebuilds the
--- player label. Sprite labels pool lazily in Update.
+-- player label. Sprite labels pool lazily in Update; decal labels are built
+-- once here (unlike sprites, decals are static — no per-frame state to pool
+-- against).
 function SectorTopDown:LoadMap(map)
 	self._gen += 1
 	local gen = self._gen
@@ -279,6 +294,10 @@ function SectorTopDown:LoadMap(map)
 		label:Destroy()
 	end
 	self._spriteSlots = {}
+	for _, label in pairs(self._decalSlots) do
+		label:Destroy()
+	end
+	self._decalSlots = {}
 	if self._player then
 		self._player:Destroy()
 		self._player = nil
@@ -290,6 +309,31 @@ function SectorTopDown:LoadMap(map)
 	-- Old CameraController convention: the container spans the whole map,
 	-- scaled by zoom against the 960x540 canvas space.
 	self._container.Size = UDim2.fromScale(mapW / CANVAS_W * self._zoom, mapH / CANVAS_H * self._zoom)
+
+	-- Decals: floor/ceiling only (a wall face has no sensible flat 2-D
+	-- representation in this top-down view — 3-D-only, per the engine's
+	-- decal design). Pooled ImageLabels, not baked into the raster, so
+	-- rotation is just the Rotation property instead of per-pixel work.
+	if map.data.decals then
+		for _, d in ipairs(map.data.decals) do
+			if d.surface == "floor" or d.surface == "ceiling" then
+				local label = Instance.new("ImageLabel")
+				label.Name                   = "Decal_" .. tostring(d._docId)
+				label.AnchorPoint            = Vector2.new(0.5, 0.5)
+				label.Size                   = UDim2.fromScale(d.width / mapW, d.height / mapH)
+				label.Position               = UDim2.fromScale(
+					(d.x - bounds.Min.X) / mapW, (d.y - bounds.Min.Y) / mapH)
+				label.Rotation               = d.rotation or 0
+				label.BackgroundTransparency = 1
+				label.BorderSizePixel        = 0
+				label.ResampleMode           = Enum.ResamplerMode.Pixelated
+				label.Image                  = d.tex or ""
+				label.ZIndex                 = DECAL_Z
+				label.Parent                 = self._container
+				self._decalSlots[d._docId] = label
+			end
+		end
+	end
 
 	-- Player: the shared walk-cycle sheet, 32x32 display, center-anchored.
 	local player = Instance.new("ImageLabel")
