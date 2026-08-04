@@ -37,7 +37,7 @@ function SectorMapViewer.new(canvas)
 	frame.Size                   = UDim2.fromScale(1, 1)
 	frame.BackgroundColor3       = Color3.fromRGB(8, 8, 10)
 	frame.BorderSizePixel        = 0
-	frame.ZIndex                 = 60  -- above minimap (50), below pause (85) / fade (100)
+	frame.ZIndex                 = 60  -- above SectorMinimap (49), below pause (85) / fade (100)
 	frame.Visible                = false
 	frame.Parent                 = canvas
 

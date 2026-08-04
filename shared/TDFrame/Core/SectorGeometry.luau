@@ -189,22 +189,49 @@ end
 -- textures). Returns nil for a degenerate anchor (e.g. a zero-length wall
 -- edge), matching the wall-quad loop's own skip-on-degenerate convention.
 --
+-- Both branches build their 4 local corners from the SAME order,
+-- { {hw,hh}, {-hw,hh}, {-hw,-hh}, {hw,-hh} } (relative to the quad's own
+-- center, before rotation) — matched to addDecalQuad's fixed UV assignment
+-- (corner1->uv(0,0), corner2->uv(1,0), corner3->uv(1,1), corner4->uv(0,1))
+-- so that: local +hh (this decal's own "up," before any rotation) pairs
+-- with UV v=0 (Roblox's EditableMesh samples v=0 from the TOP of the source
+-- image), and local +hw pairs with UV u=0 (the image's left edge). Both
+-- reasoned, not Studio-verified (no authoritative doc found for either
+-- axis) — same category of Roblox-empirical unknown as SectorMeshBuilder's
+-- own flipWinding. The v-orientation half was confirmed correct by the user
+-- in Studio; the u-orientation half (originally left unswapped) was
+-- reported mirrored and is what this swap fixes. If a decal ever looks
+-- wrong again, this shared corner order is the one place to flip either
+-- axis back.
+local DECAL_LOCAL_CORNERS = { { 1, 1 }, { -1, 1 }, { -1, -1 }, { 1, -1 } }
+
 --   surface = "floor" | "ceiling": { sectorIndex, x, y, width, height, rotation, light }
---   surface = "wall":              { x1, y1, x2, y2, z0, z1, u, v, width, height, light }
+--   surface = "wall":              { x1, y1, x2, y2, z0, z1, u, v, width, height, rotation, light }
 function SectorGeometry.DecalQuad(map, decal)
 	if decal.surface == "wall" then
 		local dx, dy = decal.x2 - decal.x1, decal.y2 - decal.y1
 		local len = math.sqrt(dx * dx + dy * dy)
 		if len < EPS then return nil end
 		local ux, uy = dx / len, dy / len
-		local u0 = decal.u or 0
-		local u1 = u0 + decal.width
-		local v0 = decal.z0 + (decal.v or 0)
-		local v1 = v0 + decal.height
-		local ax, ay = decal.x1 + ux * u0, decal.y1 + uy * u0
-		local bx, by = decal.x1 + ux * u1, decal.y1 + uy * u1
+		local hw, hh = decal.width / 2, decal.height / 2
+		-- Center of the quad in the wall's own local (u = along the edge,
+		-- v = world height) plane — decal.u/decal.v remain the quad's
+		-- bottom-left corner (unchanged field meaning, matches every
+		-- existing caller), the center is only ever derived here.
+		local cu = (decal.u or 0) + hw
+		local cv = decal.z0 + (decal.v or 0) + hh
+		local rot = math.rad(decal.rotation or 0)
+		local cos, sin = math.cos(rot), math.sin(rot)
+		local corners = table.create(4)
+		for i, lc in ipairs(DECAL_LOCAL_CORNERS) do
+			local lu, lv = lc[1] * hw, lc[2] * hh
+			local ru = lu * cos - lv * sin
+			local rv = lu * sin + lv * cos
+			local u = cu + ru
+			corners[i] = { decal.x1 + ux * u, decal.y1 + uy * u, cv + rv }
+		end
 		return {
-			corners = { { ax, ay, v0 }, { bx, by, v0 }, { bx, by, v1 }, { ax, ay, v1 } },
+			corners = corners,
 			normal = { dy / len, 0, -dx / len },
 		}
 	end
@@ -216,10 +243,11 @@ function SectorGeometry.DecalQuad(map, decal)
 	local cos, sin = math.cos(rot), math.sin(rot)
 	local hw, hh = decal.width / 2, decal.height / 2
 	local corners = table.create(4)
-	for i, lc in ipairs({ { -hw, -hh }, { hw, -hh }, { hw, hh }, { -hw, hh } }) do
+	for i, lc in ipairs(DECAL_LOCAL_CORNERS) do
+		local lu, lv = lc[1] * hw, lc[2] * hh
 		corners[i] = {
-			decal.x + lc[1] * cos - lc[2] * sin,
-			decal.y + lc[1] * sin + lc[2] * cos,
+			decal.x + lu * cos - lv * sin,
+			decal.y + lu * sin + lv * cos,
 			z,
 		}
 	end

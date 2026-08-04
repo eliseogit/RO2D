@@ -52,6 +52,16 @@ function InteractionHandler:SetSpriteManager(spriteManager)
 	self._spriteManager = spriteManager
 end
 
+-- SetCueCallback registers fn(cue) fired on interaction events — "interact"
+-- when a press actually triggers an interactable/sprite (not on empty
+-- presses), "advance" when a press advances open dialogue. Injected (same
+-- setter pattern as SetFacingProvider/SetSpriteManager above) because this
+-- handler owns its OWN InputBegan connection, so the caller can't observe
+-- presses externally; GameManager wires this to the audio system's UI blips.
+function InteractionHandler:SetCueCallback(fn)
+	self._cue = fn
+end
+
 function InteractionHandler:GetNearbyInteractable()
 	if self._dialogueBox:IsActive() then return nil end
 	local x, y     = self._entity:GetPosition()
@@ -86,6 +96,9 @@ end
 function InteractionHandler:_onPressed()
 	-- If dialogue is open, Z key advances it rather than checking the world.
 	if self._dialogueBox:IsActive() then
+		if self._cue then
+			self._cue("advance")
+		end
 		self._dialogueBox:Advance()
 		return
 	end
@@ -101,6 +114,9 @@ function InteractionHandler:_onPressed()
 
 	for _, obj in self._interactables do
 		if math.abs(obj.x - checkX) < TILE_SIZE and math.abs(obj.y - checkY) < TILE_SIZE then
+			if self._cue then
+				self._cue("interact")
+			end
 			self._dialogueBox:Show(obj.dialogue)
 			return
 		end
@@ -110,6 +126,9 @@ function InteractionHandler:_onPressed()
 	if self._spriteManager then
 		local nearbySprites = self._spriteManager:GetNearbyInteractables(x, y, 24)
 		for _, inst in ipairs(nearbySprites) do
+			if self._cue then
+				self._cue("interact")
+			end
 			if inst.dialogue then
 				self._dialogueBox:Show(inst.dialogue, inst.onInteract)
 			elseif inst.onInteract then

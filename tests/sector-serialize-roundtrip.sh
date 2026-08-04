@@ -42,6 +42,8 @@ doc:AddEmitter({ x = 8, y = 8, radius = 4, intensity = 0.7 })
 doc:AddInteractable({ x = 2, y = 2, dialogue = { "hi", "there" } })
 doc:AddExit({ x = 1, y = 1, targetMap = "Other", spawnX = 3, spawnY = 3 })
 doc:AddDecal({ surface = "floor", sectorId = sid, x = 20, y = 20, width = 8, height = 8, tex = "d" })
+doc:AddSound({ x = 30, y = 30, sound = "test_loop", volume = 0.8, radius = 6 })
+doc:SetMusic("music_theme_a")
 print(doc:Serialize())
 LUAU
 } > "$GEN"
@@ -87,6 +89,10 @@ check(#RoundTripData.exits == 1 and RoundTripData.exits[1].targetMap == "Other",
 	"roundtrip: exits survive Serialize()")
 check(#RoundTripData.decals == 1 and RoundTripData.decals[1].tex == "d",
 	"roundtrip: decals survive Serialize()")
+check(#RoundTripData.sounds == 1 and RoundTripData.sounds[1].sound == "test_loop"
+	and RoundTripData.sounds[1].volume == 0.8 and RoundTripData.sounds[1].radius == 6,
+	"roundtrip: sound entities survive Serialize()")
+check(RoundTripData.music == "music_theme_a", "roundtrip: the per-map music key survives Serialize()")
 
 if failed then
 	error("SECTOR SERIALIZE ROUND-TRIP TEST FAILED")

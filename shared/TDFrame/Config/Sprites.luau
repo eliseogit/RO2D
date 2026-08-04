@@ -39,6 +39,14 @@
 --                           override on the instance still wins when set
 --   onInteract   (function) optional callback; fires after the dialogue completes,
 --                           or immediately when no dialogue is present
+--   sound        (string)   optional Config/Sounds.luau KEY (not an asset id —
+--                           same key-indirection as objects' `type` field into
+--                           THIS table): every placed object of this sprite
+--                           type automatically emits that sound as a looping
+--                           spatial source at its position (AudioManager
+--                           creates/destroys these alongside the room's
+--                           placed sound entities; sprite positions are
+--                           static, so the emitter never needs to move)
 
 local Sprites = {}
 
@@ -145,9 +153,12 @@ Sprites["npc_sheet"] = {
 	interactable = false,
 }
 
-local testSound = Instance.new("Sound", game.Workspace)
-testSound.SoundId = "rbxassetid://134174568137329"
-
+-- The old module-scope test Sound Instance (played via onInteract) is gone:
+-- a side-effecting require that parented a raw Sound into Workspace, outside
+-- the AudioManager's master bus (so it ignored pause-ducking and every other
+-- mix control). Replaced by the `sound` field below — a proper looping
+-- spatial source — and the interact blip now comes from AudioManager's own
+-- ui_interact cue.
 Sprites["test_object"] = {
 	name         = "Test Object",
 	asset        = "rbxassetid://114794457469422",
@@ -158,7 +169,7 @@ Sprites["test_object"] = {
 	collider     = { width = 10, height = 10, offsetX = 0, offsetY = 0 },
 	interactable = true,
 	dialogue     = {"Raaa ee aa"},
-	onInteract   = function() testSound:Play() end
+	sound        = "test_loop",
 }
 
 return Sprites

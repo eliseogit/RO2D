@@ -1,52 +1,159 @@
--- SectorEditPanel: lightweight property panel for the top-down editor's
--- current selection (SectorEditOverlay:GetSelection() — vertex/edge/sector;
--- objects/emitters/interactables/exits/decals have no click-to-select picking
--- built yet in this revision, so they have no panel fields either — an
--- honest scope boundary, not an oversight).
+-- SectorEditPanel: lightweight property panel for the current editor
+-- selection — vertex/edge/sector from the 2-D overlay, or (once wired) a
+-- first-person 3-D pick.
 --
--- Parented to the CANVAS (not screenGui): the panel only edits entities the
--- 2-D overlay can select, so it's correct for it to share the canvas's
--- top-down-only visibility, same reasoning as SectorEditOverlay itself.
+-- Parented to SCREENGUI, not canvas: GameManager's enterFpView() sets
+-- canvas.Visible = false to reveal the real 3-D viewport underneath (canvas
+-- is an opaque backdrop Frame), so anything meant to render in FP editing —
+-- like this panel — must live outside canvas entirely, same reasoning
+-- DialogueBox/MobileControls already follow. An earlier revision of this
+-- file parented to canvas deliberately, on the assumption only the 2-D
+-- overlay would ever produce a selection; that assumption no longer holds
+-- once FP picking exists, so this is a corrected default, not a regression.
 --
 -- Field rows commit on FocusLost (Enter or click-away), never per-keystroke —
 -- typing "1" while backspacing to "12" would otherwise fire a full
 -- recompile+rebuild on every character. A row reverts to the last committed
 -- value on an unparseable number so a typo can't silently commit garbage or
 -- desync the displayed value from the document.
+local Textures          = require(script.Parent.Parent.Config.Textures)
+local Sprites           = require(script.Parent.Parent.Config.Sprites)
+local Sounds            = require(script.Parent.Parent.Config.Sounds)
+local SectorAssetPicker = require(script.Parent.SectorAssetPicker)
+
 local SectorEditPanel = {}
 SectorEditPanel.__index = SectorEditPanel
 
 -- Per-selection-kind field schema: `key` is read via the matching `get`/`set`
 -- below, `numeric` picks tonumber() parsing vs. plain string (texture ids).
+-- `picker` (optional): "texture" | "sprite" | "decal" — rows with this set
+-- gain a small browse button (SectorAssetPicker) listing config entries.
+-- IMPORTANT asymmetry a picked entry resolves through differently depending
+-- on which:
+--   "texture" -> Config/Textures.luau entries only, writes `entry.asset`
+--     (the raw id) into the field.
+--   "sprite" -> Config/Sprites.luau entries only, writes `entry.key`
+--     (object.type stores the Sprites TABLE KEY, not an asset id — see
+--     SpriteManager's `self._sprites[obj.type]` lookup).
+--   "decal" -> BOTH Textures.luau entries AND Sprites.luau entries that
+--     carry a real top-level `.asset` (single-static-sprite entries like
+--     "barrel"/"test_object" — directional/animated/sheet sprites have no
+--     single asset id and are excluded), writes `entry.asset` — a decal's
+--     `tex` field is just a raw asset id like any texture field, so a
+--     sprite picked for a decal resolves the SAME way a texture does, not
+--     the object.type way.
+--   "sound" -> Config/Sounds.luau entries only, writes `entry.key` (a sound
+--     entity's `sound` field stores the Sounds TABLE KEY, resolved by
+--     AudioManager at LoadRoom — the same key-indirection as "sprite", NOT
+--     the raw-asset way).
+-- All handled in `_openPicker` below, not here.
 local SCHEMAS = {
 	vertex = {
 		{ key = "x", label = "X", numeric = true },
 		{ key = "y", label = "Y", numeric = true },
 	},
 	edge = {
-		{ key = "wallTex", label = "Wall Texture", numeric = false },
+		{ key = "wallTex", label = "Wall Texture", numeric = false, picker = "texture" },
 		{ key = "offsetU", label = "Offset U", numeric = true },
 		{ key = "offsetV", label = "Offset V", numeric = true },
 	},
 	sector = {
-		{ key = "floorTex", label = "Floor Texture", numeric = false },
-		{ key = "ceilTex", label = "Ceiling Texture", numeric = false },
+		{ key = "floorTex", label = "Floor Texture", numeric = false, picker = "texture" },
+		{ key = "ceilTex", label = "Ceiling Texture", numeric = false, picker = "texture" },
 		{ key = "floorZ", label = "Floor Height", numeric = true },
 		{ key = "ceilZ", label = "Ceiling Height", numeric = true },
 		{ key = "light", label = "Light", numeric = true },
 	},
+	-- `type` (the Sprites.luau key) is now editable via the sprite picker —
+	-- previously creation-time-only; `dialogue`/`onInteract` stay excluded
+	-- (dialogue is an array of page strings, onInteract a live function —
+	-- neither fits a scalar TextBox, and onInteract doesn't even survive
+	-- Serialize() today) — both remain creation-time-only, set via AddObject.
+	object = {
+		{ key = "type", label = "Sprite", numeric = false, picker = "sprite" },
+		{ key = "x", label = "X", numeric = true },
+		{ key = "y", label = "Y", numeric = true },
+		{ key = "facing", label = "Facing", numeric = false },
+	},
+	emitter = {
+		{ key = "x", label = "X", numeric = true },
+		{ key = "y", label = "Y", numeric = true },
+		{ key = "radius", label = "Radius", numeric = true },
+		{ key = "intensity", label = "Intensity", numeric = true },
+	},
+	-- interactable's `dialogue` is excluded for the same reason as object's.
+	interactable = {
+		{ key = "x", label = "X", numeric = true },
+		{ key = "y", label = "Y", numeric = true },
+	},
+	exit = {
+		{ key = "targetMap", label = "Target Map", numeric = false },
+		{ key = "spawnX", label = "Spawn X", numeric = true },
+		{ key = "spawnY", label = "Spawn Y", numeric = true },
+		{ key = "x", label = "X", numeric = true },
+		{ key = "y", label = "Y", numeric = true },
+	},
+	-- Decals have two field sets depending on surface (floor/ceiling use raw
+	-- x,y; wall is edge-relative via u,v) — Update() picks between them by
+	-- reading the selected decal's own `surface` field; sectorId/edgePos/
+	-- holeIndex are fixed addressing, shown in the title, not edited.
+	decal_floor = {
+		{ key = "x", label = "X", numeric = true },
+		{ key = "y", label = "Y", numeric = true },
+		{ key = "tex", label = "Texture", numeric = false, picker = "decal" },
+		{ key = "width", label = "Width", numeric = true },
+		{ key = "height", label = "Height", numeric = true },
+		{ key = "rotation", label = "Rotation", numeric = true },
+	},
+	decal_wall = {
+		{ key = "tex", label = "Texture", numeric = false, picker = "decal" },
+		{ key = "width", label = "Width", numeric = true },
+		{ key = "height", label = "Height", numeric = true },
+		{ key = "u", label = "U", numeric = true },
+		{ key = "v", label = "V", numeric = true },
+		{ key = "rotation", label = "Rotation", numeric = true },
+	},
+	sound = {
+		{ key = "sound", label = "Sound", numeric = false, picker = "sound" },
+		{ key = "x", label = "X", numeric = true },
+		{ key = "y", label = "Y", numeric = true },
+		{ key = "volume", label = "Volume", numeric = true },
+		{ key = "radius", label = "Radius", numeric = true },
+	},
 }
-local MAX_ROWS = 5  -- the widest schema (sector) has 5 fields
+local MAX_ROWS = 6  -- the widest schemas (decal_floor/decal_wall) have 6 fields
 
-local function titleFor(sel)
+local function titleFor(doc, sel)
 	if sel.kind == "vertex" then
 		return string.format("Vertex %d", sel.id)
 	elseif sel.kind == "edge" then
 		return string.format("Edge %d · Sector %d%s", sel.pos, sel.sectorId,
 			if sel.holeIndex then " (hole " .. sel.holeIndex .. ")" else "")
-	else
+	elseif sel.kind == "sector" then
 		return string.format("Sector %d", sel.id)
+	elseif sel.kind == "object" then
+		return string.format("Object %d · %s", sel.id, doc:GetObject(sel.id).type)
+	elseif sel.kind == "emitter" then
+		return string.format("Emitter %d", sel.id)
+	elseif sel.kind == "interactable" then
+		return string.format("Interactable %d", sel.id)
+	elseif sel.kind == "exit" then
+		return string.format("Exit %d", sel.id)
+	elseif sel.kind == "sound" then
+		return string.format("Sound %d · %s", sel.id, tostring(doc:GetSound(sel.id).sound))
+	else -- decal
+		local surfaceLabel = if doc:GetDecal(sel.id).surface == "wall" then "Wall" else "Floor"
+		return string.format("Decal %s %d", surfaceLabel, sel.id)
 	end
+end
+
+-- Which SCHEMAS key describes `sel` — a plain lookup for every kind except
+-- decal, which branches on the selected record's own `surface`.
+local function schemaKeyFor(doc, sel)
+	if sel.kind == "decal" then
+		return if doc:GetDecal(sel.id).surface == "wall" then "decal_wall" else "decal_floor"
+	end
+	return sel.kind
 end
 
 -- Reads the current value for one schema field out of the document, given
@@ -71,9 +178,21 @@ local function getField(doc, sel, key)
 		if key == "wallTex" then return ov.wallTex
 		elseif key == "offsetU" then return ov.offsetU or 0
 		else return ov.offsetV or 0 end
-	else
+	elseif sel.kind == "sector" then
 		local sec = doc:GetSector(sel.id)
 		return sec[key]
+	elseif sel.kind == "object" then
+		return doc:GetObject(sel.id)[key]
+	elseif sel.kind == "emitter" then
+		return doc:GetEmitter(sel.id)[key]
+	elseif sel.kind == "interactable" then
+		return doc:GetInteractable(sel.id)[key]
+	elseif sel.kind == "exit" then
+		return doc:GetExit(sel.id)[key]
+	elseif sel.kind == "sound" then
+		return doc:GetSound(sel.id)[key]
+	else -- decal
+		return doc:GetDecal(sel.id)[key]
 	end
 end
 
@@ -90,7 +209,7 @@ local function setField(doc, sel, key, value)
 			local v = if key == "offsetV" then value else getField(doc, sel, "offsetV")
 			doc:SetEdgeOffset(sel.sectorId, sel.pos, u, v, sel.holeIndex)
 		end
-	else
+	elseif sel.kind == "sector" then
 		if key == "floorTex" then doc:SetSectorTexture(sel.id, "floor", value)
 		elseif key == "ceilTex" then doc:SetSectorTexture(sel.id, "ceil", value)
 		elseif key == "light" then doc:SetSectorLight(sel.id, value)
@@ -99,20 +218,33 @@ local function setField(doc, sel, key, value)
 			local ceilZ  = if key == "ceilZ" then value else getField(doc, sel, "ceilZ")
 			doc:SetSectorHeights(sel.id, floorZ, ceilZ)
 		end
+	elseif sel.kind == "object" then
+		doc:SetObject(sel.id, { [key] = value })
+	elseif sel.kind == "emitter" then
+		doc:SetEmitter(sel.id, { [key] = value })
+	elseif sel.kind == "interactable" then
+		doc:SetInteractable(sel.id, { [key] = value })
+	elseif sel.kind == "exit" then
+		doc:SetExit(sel.id, { [key] = value })
+	elseif sel.kind == "sound" then
+		doc:SetSound(sel.id, { [key] = value })
+	else -- decal
+		doc:SetDecal(sel.id, { [key] = value })
 	end
 end
 
-function SectorEditPanel.new(canvas, onCommit)
+function SectorEditPanel.new(screenGui, onCommit)
 	local frame = Instance.new("Frame")
 	frame.Name                   = "SectorEditPanel"
-	frame.Size                   = UDim2.fromScale(0.2, 0.34)
-	frame.Position               = UDim2.fromScale(0.78, 0.03)
+	frame.AnchorPoint            = Vector2.new(1, 0)
+	frame.Size                   = UDim2.fromOffset(260, 190)
+	frame.Position               = UDim2.new(1, -20, 0, 20)
 	frame.BackgroundColor3       = Color3.fromRGB(20, 20, 25)
 	frame.BackgroundTransparency = 0.15
 	frame.BorderSizePixel        = 0
 	frame.ZIndex                 = 68
 	frame.Visible                = false
-	frame.Parent                 = canvas
+	frame.Parent                 = screenGui
 
 	local title = Instance.new("TextLabel")
 	title.Name                   = "Title"
@@ -140,7 +272,7 @@ function SectorEditPanel.new(canvas, onCommit)
 		label.Parent                 = frame
 
 		local box = Instance.new("TextBox")
-		box.Size                   = UDim2.fromScale(0.58, rowH * 0.8)
+		box.Size                   = UDim2.fromScale(0.46, rowH * 0.8)
 		box.Position               = UDim2.fromScale(0.4, rowH * i)
 		box.BackgroundColor3       = Color3.fromRGB(35, 35, 40)
 		box.BorderSizePixel        = 0
@@ -151,12 +283,30 @@ function SectorEditPanel.new(canvas, onCommit)
 		box.ZIndex                 = 69
 		box.Parent                 = frame
 
-		rows[i] = { label = label, box = box, key = nil, lastValue = nil, focused = false }
+		-- Browse button — only shown for rows whose schema field carries a
+		-- `picker` tag (set in Update() below); opens SectorAssetPicker
+		-- listing Config/Textures.luau or Config/Sprites.luau entries.
+		local pickerBtn = Instance.new("TextButton")
+		pickerBtn.Size                   = UDim2.fromScale(0.12, rowH * 0.8)
+		pickerBtn.Position               = UDim2.fromScale(0.86, rowH * i)
+		pickerBtn.BackgroundColor3       = Color3.fromRGB(50, 50, 56)
+		pickerBtn.BorderSizePixel        = 0
+		pickerBtn.Text                   = "..."
+		pickerBtn.TextColor3             = Color3.fromRGB(230, 230, 230)
+		pickerBtn.Font                   = Enum.Font.Code
+		pickerBtn.TextSize               = 12
+		pickerBtn.ZIndex                 = 69
+		pickerBtn.Visible                = false
+		pickerBtn.Parent                 = frame
+
+		rows[i] = { label = label, box = box, pickerBtn = pickerBtn, key = nil,
+			pickerKind = nil, lastValue = nil, focused = false }
 	end
 
 	local self = setmetatable({
 		_frame = frame, _title = title, _rows = rows,
 		_doc = nil, _onCommit = onCommit,
+		_picker = SectorAssetPicker.new(screenGui),
 	}, SectorEditPanel)
 
 	for i, row in ipairs(rows) do
@@ -165,9 +315,24 @@ function SectorEditPanel.new(canvas, onCommit)
 			row.focused = false
 			self:_commitRow(i)
 		end)
+		row.pickerBtn.Activated:Connect(function()
+			self:_openPicker(i)
+		end)
 	end
 
 	return self
+end
+
+-- Shared commit tail for both the typed-FocusLost path (_commitRow) and the
+-- picker-pick path (_openPicker) — one commit mechanism, not two.
+function SectorEditPanel:_applyFieldValue(i, value)
+	local row = self._rows[i]
+	setField(self._doc, self._selection, row.key, value)
+	row.lastValue = value
+	row.box.Text = tostring(value or "")
+	if self._onCommit then
+		self._onCommit()
+	end
 end
 
 function SectorEditPanel:_commitRow(i)
@@ -186,42 +351,143 @@ function SectorEditPanel:_commitRow(i)
 	else
 		value = if text == "" then nil else text
 	end
-	setField(self._doc, self._selection, row.key, value)
-	row.lastValue = value
-	if self._onCommit then
-		self._onCommit()
+	self:_applyFieldValue(i, value)
+end
+
+-- Opens the asset picker for row i, listing config entries per the row's
+-- `pickerKind` (see SCHEMAS' own header note for exactly which config(s)
+-- each kind draws from and which field the pick resolves to). Entries whose
+-- config record still carries a "YOUR_..." placeholder value anywhere in it
+-- are always skipped — those aren't usable yet and would otherwise list as
+-- selectable-but-broken.
+local function hasPlaceholder(v, seen)
+	seen = seen or {}
+	if type(v) == "string" then
+		return v:find("YOUR_") ~= nil
 	end
+	if type(v) == "table" and not seen[v] then
+		seen[v] = true
+		for _, sub in pairs(v) do
+			if hasPlaceholder(sub, seen) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- Appends entries from `config` into `entries`, skipping placeholder
+-- records; if `requireAsset` is set, also skips any entry with no top-level
+-- `.asset` (directional/animated/sheet Sprites entries have no single asset
+-- id to hand a texture-shaped field, so decal's "both configs" picker must
+-- exclude them — a plain "texture" or "sprite" picker has no such
+-- requirement, since sprite picks resolve via `.key`, not `.asset`).
+local function addPickerEntries(entries, config, requireAsset)
+	for key, cfg in pairs(config) do
+		if not hasPlaceholder(cfg) and (not requireAsset or cfg.asset) then
+			entries[#entries + 1] = { key = key, label = cfg.name or key, asset = cfg.asset }
+		end
+	end
+end
+
+function SectorEditPanel:_openPicker(i)
+	local row = self._rows[i]
+	if not row.pickerKind then
+		return
+	end
+	local entries = {}
+	if row.pickerKind == "texture" then
+		addPickerEntries(entries, Textures, false)
+	elseif row.pickerKind == "sprite" then
+		addPickerEntries(entries, Sprites, false)
+	elseif row.pickerKind == "sound" then
+		addPickerEntries(entries, Sounds, false)
+	else -- "decal": both configs, but only Sprites entries with a real single asset id
+		addPickerEntries(entries, Textures, false)
+		addPickerEntries(entries, Sprites, true)
+	end
+	table.sort(entries, function(a, b) return a.label < b.label end)
+	self._picker:Open(entries, function(entry)
+		-- Key-indirection kinds write the config KEY; the rest write the raw
+		-- asset id (see the SCHEMAS header's asymmetry note).
+		local byKey = row.pickerKind == "sprite" or row.pickerKind == "sound"
+		self:_applyFieldValue(i, if byKey then entry.key else entry.asset)
+	end)
 end
 
 function SectorEditPanel:SetDocument(doc)
 	self._doc = doc
 end
 
--- Per-frame refresh: shows/repopulates rows for the current selection kind.
--- Never overwrites a row the user currently has focused (mid-edit), so
--- typing isn't clobbered by the same recompute that reflects OTHER rows'
--- committed changes.
-function SectorEditPanel:Update(selection)
-	self._selection = selection
-	if not selection or not self._doc then
+-- Hides one row's label/box/pickerBtn and clears its schema binding —
+-- shared by the "no field at this index" case below and the N>1/loop
+-- read-only states.
+function SectorEditPanel:_hideRow(row)
+	row.label.Visible = false
+	row.box.Visible = false
+	row.pickerBtn.Visible = false
+	row.key = nil
+	row.pickerKind = nil
+end
+
+-- Per-frame refresh: shows/repopulates rows for the current selection.
+-- selectionArray: 0+ tagged entries (see SectorEditOverlay's own _selection
+-- field comment). 0 items -> hidden. Exactly 1 -> unwrapped and rendered
+-- exactly as before, UNLESS it's a "loop" tag (only reachable via
+-- Shift+click, representing a whole selected pillar/room's vertex group) —
+-- that has no field schema, so it shows a read-only title instead. >1 items
+-- -> "N items selected", no editable fields (multi-select is for
+-- grouping-to-move only, not bulk field editing — wasn't asked for). Never
+-- overwrites a row the user currently has focused (mid-edit), so typing
+-- isn't clobbered by the same recompute that reflects OTHER rows' committed
+-- changes.
+function SectorEditPanel:Update(selectionArray)
+	selectionArray = selectionArray or {}
+	local n = #selectionArray
+
+	if n == 0 or not self._doc then
+		self._selection = nil
 		self._frame.Visible = false
 		return
 	end
-	self._frame.Visible = true
-	self._title.Text = titleFor(selection)
 
-	local schema = SCHEMAS[selection.kind]
+	self._frame.Visible = true
+
+	if n > 1 then
+		self._selection = nil
+		self._title.Text = string.format("%d items selected", n)
+		for _, row in ipairs(self._rows) do
+			self:_hideRow(row)
+		end
+		return
+	end
+
+	local selection = selectionArray[1]
+	self._selection = selection
+
+	if selection.kind == "loop" then
+		self._title.Text = string.format("Room/Pillar \xc2\xb7 Sector %d%s", selection.sectorId,
+			if selection.holeIndex then " (hole " .. selection.holeIndex .. ")" else " (outer)")
+		for _, row in ipairs(self._rows) do
+			self:_hideRow(row)
+		end
+		return
+	end
+
+	self._title.Text = titleFor(self._doc, selection)
+
+	local schema = SCHEMAS[schemaKeyFor(self._doc, selection)]
 	for i, row in ipairs(self._rows) do
 		local field = schema[i]
 		if not field then
-			row.label.Visible = false
-			row.box.Visible = false
-			row.key = nil
+			self:_hideRow(row)
 		else
 			row.label.Visible = true
 			row.box.Visible = true
+			row.pickerBtn.Visible = field.picker ~= nil
 			row.key = field.key
 			row.numeric = field.numeric
+			row.pickerKind = field.picker
 			row.label.Text = field.label
 			if not row.focused then
 				local value = getField(self._doc, selection, field.key)
@@ -234,6 +500,7 @@ end
 
 function SectorEditPanel:Destroy()
 	self._frame:Destroy()
+	self._picker:Destroy()
 end
 
 return SectorEditPanel

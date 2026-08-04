@@ -523,6 +523,20 @@ check(#m4.exits == 1 and m4.exits[1].targetMap == "Other", "document: exits roun
 check(#m4.decals == 1 and m4.decals[1].tex == "d" and m4.decals[1].sectorIndex == 1,
 	"document: decals round-trip with sectorId resolved to the compiled sector index")
 
+-- Flat-entity read accessors (editor Phase 11): mirror Vertices()/Sectors()/
+-- SectorOrder() for objects/emitters/interactables/exits/decals — live
+-- tables, no defensive copy, so a mutation via Set* is visible without
+-- re-fetching. External picking code (SectorEditPicking2D's NearestFlat,
+-- SectorPicking3D's entity ray-test) reads these directly.
+check(doc4:Objects()[objId].type == "test_object", "document: Objects() exposes the live object store")
+check(doc4:Emitters()[next(doc4:Emitters())].radius == 4, "document: Emitters() exposes the live emitter store")
+check(doc4:Interactables()[next(doc4:Interactables())].dialogue[1] == "hi",
+	"document: Interactables() exposes the live interactable store")
+check(doc4:Exits()[next(doc4:Exits())].targetMap == "Other", "document: Exits() exposes the live exit store")
+check(doc4:Decals()[next(doc4:Decals())].tex == "d", "document: Decals() exposes the live decal store")
+doc4:SetObject(objId, { x = 99, y = 99 })
+check(doc4:Objects()[objId].x == 99, "document: Objects() reflects a SetObject mutation without re-fetching")
+
 -- ============================================================
 -- offsetU/offsetV wiring (editor Phase 3): a document-authored per-edge
 -- texture offset must survive Compile() into the sidedef, through
@@ -587,10 +601,10 @@ docD:AddDecal({ surface = "floor", sectorId = secD, x = 32, y = 32, width = 16, 
 local mapD = SectorMap.new(docD:Compile())
 local qFloor = SectorGeometry.DecalQuad(mapD, mapD.data.decals[1])
 check(qFloor ~= nil, "decal geometry: floor decal resolves")
-check(math.abs(qFloor.corners[1][1] - 24) < 0.01 and math.abs(qFloor.corners[1][2] - 24) < 0.01
-	and qFloor.corners[1][3] == 0, "decal geometry: floor decal corner 1 at (24,24,floorZ=0)")
-check(math.abs(qFloor.corners[3][1] - 40) < 0.01 and math.abs(qFloor.corners[3][2] - 40) < 0.01,
-	"decal geometry: floor decal corner 3 at (40,40)")
+check(math.abs(qFloor.corners[1][1] - 40) < 0.01 and math.abs(qFloor.corners[1][2] - 40) < 0.01
+	and qFloor.corners[1][3] == 0, "decal geometry: floor decal corner 1 at (40,40,floorZ=0)")
+check(math.abs(qFloor.corners[3][1] - 24) < 0.01 and math.abs(qFloor.corners[3][2] - 24) < 0.01,
+	"decal geometry: floor decal corner 3 at (24,24)")
 check(qFloor.normal[1] == 0 and qFloor.normal[2] == 1 and qFloor.normal[3] == 0,
 	"decal geometry: floor decal normal points world +Y")
 
@@ -602,7 +616,7 @@ local secR = docR:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64
 docR:AddDecal({ surface = "floor", sectorId = secR, x = 32, y = 32, width = 16, height = 16, rotation = 90, tex = "d" })
 local mapR = SectorMap.new(docR:Compile())
 local qRot = SectorGeometry.DecalQuad(mapR, mapR.data.decals[1])
-check(math.abs(qRot.corners[1][1] - 40) < 0.01 and math.abs(qRot.corners[1][2] - 24) < 0.01,
+check(math.abs(qRot.corners[1][1] - 24) < 0.01 and math.abs(qRot.corners[1][2] - 40) < 0.01,
 	"decal geometry: a 90-degree rotation cycles corner 1 to corner 2's original position")
 
 -- Wall decal: anchored to edge 1 (0,0)->(64,0) of a one-sector map, u=8
@@ -618,12 +632,40 @@ check(wallDecal.x1 == 0 and wallDecal.y1 == 0 and wallDecal.x2 == 64 and wallDec
 	"decal geometry: wall decal resolves its edge to exact document-authored endpoints")
 check(wallDecal.z0 == 0 and wallDecal.z1 == 16, "decal geometry: wall decal inherits its sector's floor/ceil heights")
 local qWall = SectorGeometry.DecalQuad(mapW, wallDecal)
-check(math.abs(qWall.corners[1][1] - 8) < 0.01 and qWall.corners[1][3] == 2,
-	"decal geometry: wall decal corner 1 at (u=8, z=floorZ+v=2)")
-check(math.abs(qWall.corners[2][1] - 24) < 0.01 and qWall.corners[3][3] == 10,
+-- Center of this quad (u=8,width=16 -> center u=16; v=2,height=8,floorZ=0 ->
+-- center z=6): corner 1 = center + (hw,hh) = (u=24, z=10), the image's
+-- top-right (near the ceiling, per the shared v-fix; near u1, per the u-fix).
+check(math.abs(qWall.corners[1][1] - 24) < 0.01 and qWall.corners[1][3] == 10,
+	"decal geometry: wall decal corner 1 at (u=24, z=10) — top-right of the quad")
+check(math.abs(qWall.corners[2][1] - 8) < 0.01 and qWall.corners[2][3] == 10
+	and math.abs(qWall.corners[3][1] - 8) < 0.01 and qWall.corners[3][3] == 2,
 	"decal geometry: wall decal spans u=8..24, z=2..10")
 check(qWall.normal[1] == 0 and qWall.normal[2] == 0 and qWall.normal[3] == -1,
 	"decal geometry: wall decal normal matches the wall-quad convention")
+
+-- Wall decal, rotated 90 degrees: a SEPARATE square (16x16, unlike the
+-- 16x8 rectangle above) fixture, so a 90-degree turn cleanly cycles corner 1
+-- to the UNROTATED corner 2's position, exactly the same "square rotation"
+-- property the floor-decal rotation test above already exercises — a
+-- rectangular decal's corners don't map onto each other's ORIGINAL positions
+-- under a 90-degree turn (its footprint's u/v extents swap instead), so a
+-- square keeps this assertion simple and directly comparable to the floor
+-- case. Confirms rotation turns the image within the wall's own (u = along
+-- edge, v = world height) plane, the same 2-D-rotation code path as
+-- floor/ceiling, just in this different local basis.
+local docWR = SectorDocument.new("DocDecalWallRot")
+local secWR = docWR:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+docWR:AddDecal({ surface = "wall", sectorId = secWR, edgePos = 1, u = 8, v = 2, width = 16, height = 16, tex = "d" })
+local mapWUnrot = SectorMap.new(docWR:Compile())
+local qWallUnrot = SectorGeometry.DecalQuad(mapWUnrot, mapWUnrot.data.decals[1])
+check(math.abs(qWallUnrot.corners[2][1] - 8) < 0.01 and math.abs(qWallUnrot.corners[2][3] - 18) < 0.01,
+	"decal geometry: wall-decal-rotation fixture's unrotated corner 2 is at (u=8, z=18) — the target position below")
+
+docWR:SetDecal(next(docWR:Decals()), { rotation = 90 })
+local mapWRot = SectorMap.new(docWR:Compile())
+local qWallRot = SectorGeometry.DecalQuad(mapWRot, mapWRot.data.decals[1])
+check(math.abs(qWallRot.corners[1][1] - 8) < 0.01 and math.abs(qWallRot.corners[1][3] - 18) < 0.01,
+	"decal geometry: a 90-degree wall-decal rotation cycles corner 1 to corner 2's original position (u=8, z=18)")
 
 -- Mesh grouping: a floor decal sharing its sector's floor texture must land
 -- in the SAME (texture,light) group as the floor triangles, not a new one —
@@ -700,6 +742,658 @@ check(SectorEditPicking2D.SectorAt(docH, 16, 16) == secH, "picking2d: SectorAt f
 check(SectorEditPicking2D.SectorAt(docH, 64, 64) == nil, "picking2d: SectorAt excludes the hole interior")
 
 -- ============================================================
+-- SectorEditPicking2D.NearestFlat/NearestDecal/DecalPosition (editor Phase
+-- 13, broadened): generic point-entity picking for objects/emitters/
+-- interactables/exits and BOTH decal surfaces — the same mechanism
+-- NearestVertex is now a thin wrapper over.
+-- ============================================================
+-- Scoped in a do-block (not flat top-level like this region originally was)
+-- per the established 200-local-register-ceiling convention — the extra
+-- locals this broadened NearestDecal/DecalPosition coverage needed tipped
+-- the previously-flat section over the limit.
+do
+	local docE = SectorDocument.new("DocEntityPicking")
+	local secE = docE:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {128,0}, {128,128}, {0,128} } })
+	local objE = docE:AddObject({ type = "test_object", x = 20, y = 20 })
+	docE:AddEmitter({ x = 100, y = 100, radius = 4, intensity = 0.5 })
+	local floorDecalE = docE:AddDecal({ surface = "floor", sectorId = secE, x = 64, y = 10, width = 8, height = 8, tex = "d" })
+	-- Edge 1 is (0,0)->(128,0); u=8,width=8 centers this decal's icon at (12,0).
+	local wallDecalE = docE:AddDecal({ surface = "wall", sectorId = secE, edgePos = 1, u = 8, v = 2, width = 8, height = 8, tex = "d" })
+
+	local foundObj, objDist = SectorEditPicking2D.NearestFlat(docE:Objects(), 21, 21, 5)
+	check(foundObj == objE and math.abs(objDist - math.sqrt(2)) < 0.001,
+		"picking2d: NearestFlat finds the object within tolerance")
+	check(SectorEditPicking2D.NearestFlat(docE:Objects(), 21, 21, 0.5) == nil,
+		"picking2d: NearestFlat finds nothing outside tolerance")
+	local foundEmitter = SectorEditPicking2D.NearestFlat(docE:Emitters(), 100, 100, 1)
+	check(foundEmitter ~= nil, "picking2d: NearestFlat finds the emitter at its exact position")
+
+	local foundFloorDecal = SectorEditPicking2D.NearestDecal(docE, 64, 11, 5)
+	check(foundFloorDecal == floorDecalE, "picking2d: NearestDecal finds the floor decal")
+	local foundWallDecal = SectorEditPicking2D.NearestDecal(docE, 12, 1, 5)
+	check(foundWallDecal == wallDecalE,
+		"picking2d: NearestDecal ALSO finds the wall decal now, at its resolved edge-center icon position")
+	check(SectorEditPicking2D.NearestDecal(docE, 64, 64, 5) == nil,
+		"picking2d: NearestDecal finds nothing far from every decal")
+
+	local ux, uy = SectorEditPicking2D.DecalPosition(docE, docE:GetDecal(floorDecalE))
+	check(ux == 64 and uy == 10, "decalposition: a floor decal passes its own x,y through unchanged")
+	local wx, wy = SectorEditPicking2D.DecalPosition(docE, docE:GetDecal(wallDecalE))
+	check(math.abs(wx - 12) < 0.001 and math.abs(wy - 0) < 0.001,
+		"decalposition: a wall decal (edge 1, u=8, width=8) resolves to its quad's center (12,0)")
+end
+
+-- ============================================================
+-- SectorDocument.SplitEdge / CanRemoveVertex, SectorEditPicking2D.ClosestPointOnEdge
+-- (level-editor creation tooling): the primitives a "split this wall" UI
+-- action needs — insert a new vertex exactly on an edge, splitting it into
+-- two half-edges that both keep the original's texture, without corrupting
+-- vertex-ref bookkeeping or requiring special-case handling at the wrap
+-- (last edge -> first vertex) boundary.
+-- ============================================================
+local docSE = SectorDocument.new("DocSplitEdge")
+local secSE = docSE:Sector({
+	floorZ = 0, ceilZ = 16, wallTex = "base",
+	points = { {0,0}, {64,0}, {64,64}, {0,64} },
+})
+-- Deterministic ids: secSE == 1, then vertices 2 (0,0), 3 (64,0), 4 (64,64), 5 (0,64).
+docSE:SetEdgeTexture(secSE, 1, "wall", "special")
+local origV3Refs = docSE:VertexRefs(3)
+check(origV3Refs[1].pos == 2, "splitedge: vertex 3 (64,0) starts at loop pos 2 (sanity baseline)")
+
+local newV1 = docSE:SplitEdge(secSE, 1, 32, 0)
+local loopAfter1 = docSE:GetSector(secSE).loop
+check(#loopAfter1 == 5 and loopAfter1[2] == newV1, "splitedge: new vertex inserted right after edgePos in the loop array")
+local nvx, nvy = docSE:GetVertex(newV1)
+check(nvx == 32 and nvy == 0, "splitedge: new vertex lands at the exact (x,y) passed in")
+check(docSE:VertexRefs(3)[1].pos == 3,
+	"splitedge: an existing vertex-ref past the split point is renumbered (2 -> 3)")
+local secAfter1 = docSE:GetSector(secSE)
+check(type(secAfter1.edgeOverrides[1]) == "table" and secAfter1.edgeOverrides[1].wallTex == "special",
+	"splitedge: the first half-edge keeps the original edge's texture override")
+check(type(secAfter1.edgeOverrides[2]) == "table" and secAfter1.edgeOverrides[2].wallTex == "special",
+	"splitedge: the second half-edge ALSO inherits the original edge's texture override")
+check(not docSE:CanRemoveVertex(newV1), "splitedge: the freshly-split-in vertex is in use, not removable")
+
+-- Wrap-around: after the first split the loop has 5 entries, so the true
+-- wrap edge (last vertex -> first vertex) is now edgePos 5, not 4.
+local newV2 = docSE:SplitEdge(secSE, 5, 0, 32)
+local loopAfter2 = docSE:GetSector(secSE).loop
+check(#loopAfter2 == 6 and loopAfter2[6] == newV2 and loopAfter2[5] == 5,
+	"splitedge: a split at the wrap edge (last->first) appends the new vertex at the very end, no shift needed")
+
+local okCompile, mapOrErr = pcall(function() return SectorMap.new(docSE:Compile()) end)
+check(okCompile, "splitedge: the post-split document still compiles cleanly: " .. tostring(mapOrErr))
+
+local orphanV = docSE:AddVertex(999, 999)
+check(docSE:CanRemoveVertex(orphanV), "splitedge: a freshly-AddVertex'd orphan has no refs and is removable")
+docSE:RemoveVertex(orphanV)  -- would hard-error if CanRemoveVertex were wrong; asserts the guard's truthfulness end-to-end
+
+-- Vertex-coordinate rounding: every vertex in this engine is conventionally
+-- a whole world pixel (hand-authored maps are always integers, and the 2-D
+-- top-down rasterizer's EditableImage buffer allocation breaks outright on
+-- a non-integer map bounds) — but the level editor's mouse-to-world
+-- conversion produces arbitrary floats. AddVertex/MoveVertex/SplitEdge/
+-- :Sector() all round through roundPx so a fractional editor-placed vertex
+-- can never reach the document.
+do
+	local roundV = docSE:AddVertex(10.4, 20.6)
+	local rx, ry = docSE:GetVertex(roundV)
+	check(rx == 10 and ry == 21, "rounding: AddVertex rounds fractional coordinates to the nearest whole pixel")
+	docSE:MoveVertex(roundV, 5.5, 5.4)
+	local mx, my = docSE:GetVertex(roundV)
+	check(mx == 6 and my == 5, "rounding: MoveVertex rounds fractional coordinates to the nearest whole pixel")
+	docSE:RemoveVertex(roundV)
+
+	local docRound = SectorDocument.new("Rounding")
+	local secRound = docRound:Sector({ floorZ = 0, ceilZ = 16, points = { {0.4, 0.6}, {100,0}, {100,100}, {0,100} } })
+	local loopRound = docRound:GetSector(secRound).loop
+	local frx, fry = docRound:GetVertex(loopRound[1])
+	check(frx == 0 and fry == 1, "rounding: :Sector() rounds fractional authored points through internVertex")
+
+	local newVidRound = docRound:SplitEdge(secRound, 1, 50.4, 0.6)
+	local srx, sry = docRound:GetVertex(newVidRound)
+	check(srx == 50 and sry == 1, "rounding: SplitEdge rounds a fractional split position")
+end
+
+local cpx, cpy = SectorEditPicking2D.ClosestPointOnEdge(docSE, secSE, nil, 1, 16, 5)
+check(math.abs(cpx - 16) < 0.001 and math.abs(cpy - 0) < 0.001,
+	"closestpointonedge: an interior point projects straight onto the edge")
+local ccx, ccy = SectorEditPicking2D.ClosestPointOnEdge(docSE, secSE, nil, 1, -10, 5)
+check(math.abs(ccx - 0) < 0.001 and math.abs(ccy - 0) < 0.001,
+	"closestpointonedge: a point past the segment's start clamps to that endpoint")
+
+-- EdgeProjection (level-editor wall-decal creation): the "u" world-px
+-- distance along an edge that a wall decal's def needs, scoped in its own
+-- do-block per the established 200-local-register ceiling.
+do
+	local docEP = SectorDocument.new("DocEdgeProjection")
+	local secEP = docEP:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+	-- Deterministic ids: secEP == 1, vertices 2 (0,0), 3 (64,0), 4 (64,64), 5 (0,64).
+	local uMid, lenMid = SectorEditPicking2D.EdgeProjection(docEP, secEP, nil, 1, 32, 5)
+	check(math.abs(uMid - 32) < 0.001 and math.abs(lenMid - 64) < 0.001,
+		"edgeprojection: a point above the middle of a horizontal edge projects to u=32 of a 64-long edge")
+	local uStart = SectorEditPicking2D.EdgeProjection(docEP, secEP, nil, 1, -10, 5)
+	check(math.abs(uStart - 0) < 0.001, "edgeprojection: a point past the edge's start clamps to u=0")
+	local uEnd = SectorEditPicking2D.EdgeProjection(docEP, secEP, nil, 1, 90, 5)
+	check(math.abs(uEnd - 64) < 0.001, "edgeprojection: a point past the edge's end clamps to u=edgeLength")
+	-- Edge 2 (vertex 3 (64,0) -> vertex 4 (64,64)) is vertical.
+	local uVert, lenVert = SectorEditPicking2D.EdgeProjection(docEP, secEP, nil, 2, 70, 40)
+	check(math.abs(uVert - 40) < 0.001 and math.abs(lenVert - 64) < 0.001,
+		"edgeprojection: a vertical edge projects along its own y-span correctly")
+end
+
+-- ============================================================
+-- SectorAcoustics (spatial audio): pure portal-adjacency / occlusion-ray /
+-- reverb-classification math against compiled SectorMaps. Compiled sector
+-- indices in every fixture follow :Sector() call order (fresh documents),
+-- so index 1 = first-authored room, etc.
+--
+-- Each region's body lives in a `local run = function() ... end run()`
+-- wrapper, NOT a plain do-block: a function body is a SEPARATE compilation
+-- unit with its own fresh 200-register frame, costing the enclosing chunk
+-- just the one `run` local (freed at the do-block's end). This section
+-- originally sat at the very END of the chunk, where the accumulated
+-- top-level locals had already consumed the ENTIRE frame — even allocating
+-- one `run` local crashed the luau CLI ("Out of local registers"), which is
+-- why it now lives mid-file AND keeps the function-frame wrapper. Top-level
+-- locals are never freed before end-of-chunk, so the tail of this file has
+-- ZERO register headroom: anything appended after the picking3d section
+-- must use this wrapper form, and may need to insert earlier like this did.
+-- ============================================================
+
+-- Adjacency + depths: three rooms in a row A-B-C (full-height portals at
+-- x=128 and x=256) plus an isolated room D that touches nothing.
+do
+	local run = function()
+	local docAc = SectorDocument.new("DocAcoustics")
+	docAc:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {128,0}, {128,128}, {0,128} } })     -- A = 1
+	docAc:Sector({ floorZ = 0, ceilZ = 16, points = { {128,0}, {256,0}, {256,128}, {128,128} } }) -- B = 2
+	docAc:Sector({ floorZ = 0, ceilZ = 16, points = { {256,0}, {384,0}, {384,128}, {256,128} } }) -- C = 3
+	docAc:Sector({ floorZ = 0, ceilZ = 16, points = { {0,256}, {128,256}, {128,384}, {0,384} } }) -- D = 4
+	local mapAc = SectorMap.new(docAc:Compile())
+	local adj = SectorAcoustics.BuildAdjacency(mapAc)
+	check(#adj[1] == 1 and adj[1][1].to == 2, "acoustics: room A's only portal edge leads to B")
+	check(adj[1][1].openBot == 0 and adj[1][1].openTop == 16,
+		"acoustics: the A-B portal opening spans the full shared height 0..16")
+	check(math.abs(adj[1][1].cost - 1.5) < 0.001,
+		"acoustics: a 16px-tall opening costs 1.5 (1 + (32-16)/32)")
+	check(#adj[2] == 2, "acoustics: middle room B has portal edges to both neighbors")
+	check(#adj[4] == 0, "acoustics: isolated room D has no portal edges")
+
+	local depths = SectorAcoustics.SectorDepths(adj, 1)
+	check(depths[1].cost == 0 and depths[1].hops == 0, "acoustics: the listener's own sector is depth 0")
+	check(math.abs(depths[2].cost - 1.5) < 0.001 and depths[2].hops == 1,
+		"acoustics: one portal away costs one edge")
+	check(math.abs(depths[3].cost - 3.0) < 0.001 and depths[3].hops == 2,
+		"acoustics: two portals away accumulates both edge costs")
+	check(depths[4] == nil, "acoustics: an isolated room is absent from the depth table")
+	end
+	run()
+end
+
+-- Sealed portal: two rooms whose shared edge has zero opening (A's ceiling
+-- meets B's floor at z=12) — the welded two-sided linedef exists, but it is
+-- acoustically sealed and must be omitted from the adjacency entirely.
+do
+	local run = function()
+	local docSeal = SectorDocument.new("DocAcousticsSealed")
+	docSeal:Sector({ floorZ = 0, ceilZ = 12, points = { {0,0}, {128,0}, {128,128}, {0,128} } })
+	docSeal:Sector({ floorZ = 12, ceilZ = 24, points = { {128,0}, {256,0}, {256,128}, {128,128} } })
+	local mapSeal = SectorMap.new(docSeal:Compile())
+	local adjSeal = SectorAcoustics.BuildAdjacency(mapSeal)
+	check(#adjSeal[1] == 0 and #adjSeal[2] == 0,
+		"acoustics: a zero-height shared opening is acoustically sealed (no adjacency edge)")
+	end
+	run()
+end
+
+-- Occlusion ray: same A-B-C-D layout rebuilt (fresh doc keeps each block's
+-- register footprint small).
+do
+	local run = function()
+	local docRay = SectorDocument.new("DocAcousticsRay")
+	docRay:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {128,0}, {128,128}, {0,128} } })
+	docRay:Sector({ floorZ = 0, ceilZ = 16, points = { {128,0}, {256,0}, {256,128}, {128,128} } })
+	docRay:Sector({ floorZ = 0, ceilZ = 16, points = { {256,0}, {384,0}, {384,128}, {256,128} } })
+	docRay:Sector({ floorZ = 0, ceilZ = 16, points = { {0,256}, {128,256}, {128,384}, {0,384} } })
+	local mapRay = SectorMap.new(docRay:Compile())
+
+	local s1, p1 = SectorAcoustics.OcclusionRay(mapRay, 64, 64, 8, 100, 64, 8)
+	check(s1 == 0 and p1 == 0, "acoustics: a same-room ray is clear")
+
+	local s2, p2 = SectorAcoustics.OcclusionRay(mapRay, 64, 64, 8, 320, 64, 8)
+	check(s2 == 0 and p2 == 0, "acoustics: a ray through two open portals at a valid height is clear")
+
+	local s3, p3 = SectorAcoustics.OcclusionRay(mapRay, 64, 64, 20, 320, 64, 20)
+	check(s3 == 0 and p3 >= 1, "acoustics: the same path above the portal openings is blocked by lintels")
+
+	local s4, p4 = SectorAcoustics.OcclusionRay(mapRay, 64, 64, 8, 64, 320, 8)
+	check(s4 >= 1, "acoustics: a ray into the isolated room crosses solid walls")
+
+	-- Endpoint epsilon: a source sitting exactly ON a wall must not
+	-- self-block on that wall (crossing param t = 0 is excluded).
+	local s5, p5 = SectorAcoustics.OcclusionRay(mapRay, 0, 64, 8, 64, 64, 8)
+	check(s5 == 0 and p5 == 0, "acoustics: a source exactly on a wall does not self-block")
+	end
+	run()
+end
+
+-- Reverb classification: proxy = bbox area x height, monotonic across
+-- growing rooms, classed by the tunable thresholds.
+do
+	local run = function()
+	local docRev = SectorDocument.new("DocAcousticsReverb")
+	docRev:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })          -- 64x64x16   = 65k  -> tiny
+	docRev:Sector({ floorZ = 0, ceilZ = 16, points = { {0,128}, {192,128}, {192,320}, {0,320} } })  -- 192x192x16 = 589k -> room
+	docRev:Sector({ floorZ = 0, ceilZ = 24, points = { {256,0}, {640,0}, {640,384}, {256,384} } })  -- 384x384x24 = 3.5M -> hall
+	local mapRev = SectorMap.new(docRev:Compile())
+	local c1, x1 = SectorAcoustics.RoomAcoustics(mapRev, 1)
+	local c2, x2 = SectorAcoustics.RoomAcoustics(mapRev, 2)
+	local c3, x3 = SectorAcoustics.RoomAcoustics(mapRev, 3)
+	check(c1 == "tiny", "acoustics: a closet classes tiny")
+	check(c2 == "room", "acoustics: a standard room classes room")
+	check(c3 == "hall", "acoustics: a large space classes hall")
+	check(x1 < x2 and x2 < x3, "acoustics: the reverb size proxy grows monotonically with room volume")
+	end
+	run()
+end
+
+-- Evaluate end-to-end: L-shaped 3-room path (L1 east to L2, L2 south to L3)
+-- plus isolated D. Listener in L1; a source in L3 has NO line of sight (the
+-- direct ray crosses L1's south wall and L3's west wall) but a 2-hop portal
+-- path — the exact "hear it through the doorways, muffled" case.
+do
+	local run = function()
+	local docEv = SectorDocument.new("DocAcousticsEval")
+	docEv:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {128,0}, {128,128}, {0,128} } })       -- L1 = 1
+	docEv:Sector({ floorZ = 0, ceilZ = 16, points = { {128,0}, {256,0}, {256,128}, {128,128} } })   -- L2 = 2
+	docEv:Sector({ floorZ = 0, ceilZ = 16, points = { {128,128}, {256,128}, {256,256}, {128,256} } }) -- L3 = 3
+	docEv:Sector({ floorZ = 0, ceilZ = 16, points = { {0,384}, {128,384}, {128,512}, {0,512} } })   -- D = 4
+	local mapEv = SectorMap.new(docEv:Compile())
+	local adjEv = SectorAcoustics.BuildAdjacency(mapEv)
+	local depthsEv = SectorAcoustics.SectorDepths(adjEv, 1)
+
+	local gClear, mClear = SectorAcoustics.Evaluate(mapEv, depthsEv, 64, 64, 8, 100, 100, 8, 1)
+	check(gClear == 1 and mClear == 0, "acoustics: a clear same-room source evaluates to full gain, no muffle")
+
+	local gPath, mPath = SectorAcoustics.Evaluate(mapEv, depthsEv, 64, 64, 8, 192, 224, 8, 3)
+	check(gPath > 0.05 and gPath < 1, "acoustics: a wall-blocked source with a portal path lands between the floors")
+	check(mPath > 0 and mPath < 1, "acoustics: the portal-path source is partially muffled")
+
+	local gIso, mIso = SectorAcoustics.Evaluate(mapEv, depthsEv, 64, 64, 8, 64, 448, 8, 4)
+	check(gIso == 0.05 and mIso == 1, "acoustics: an unreachable source floors out at minimum gain, full muffle")
+	end
+	run()
+end
+
+-- Sound entities + per-map music through the document/compile pipeline
+-- (spatial audio): the generic flat-entity passthrough plus the new scalar
+-- music key. Same function-frame wrapper convention as the acoustics
+-- section above.
+do
+	local run = function()
+	local docSnd = SectorDocument.new("DocSounds")
+	local secSnd = docSnd:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+	check(secSnd ~= nil, "sounds: fixture sector builds")
+	local sndId = docSnd:AddSound({ x = 20, y = 20, sound = "test_loop", volume = 0.8, radius = 6 })
+	docSnd:SetMusic("music_theme_a")
+	check(docSnd:GetSound(sndId).sound == "test_loop", "sounds: AddSound/GetSound round-trip the config key")
+	check(docSnd:GetMusic() == "music_theme_a", "sounds: SetMusic/GetMusic round-trip the key")
+
+	local dataSnd = docSnd:Compile()
+	check(#dataSnd.sounds == 1 and dataSnd.sounds[1]._docId == sndId,
+		"sounds: Compile passes the sound list through with _docId attached")
+	check(dataSnd.sounds[1].radius == 6 and dataSnd.sounds[1].volume == 0.8,
+		"sounds: a compiled sound record keeps its authored fields")
+	check(dataSnd.music == "music_theme_a", "sounds: Compile passes the music key through verbatim")
+
+	local dataSnd2 = docSnd:Compile()
+	check(#dataSnd2.sounds == 1, "sounds: a bare re-Compile does not duplicate sound entities")
+
+	docSnd:SetSound(sndId, { volume = 0.4 })
+	check(docSnd:Compile().sounds[1].volume == 0.4, "sounds: SetSound edits flow through the next Compile")
+	docSnd:RemoveSound(sndId)
+	check(#docSnd:Compile().sounds == 0, "sounds: RemoveSound empties the compiled list")
+	end
+	run()
+end
+
+
+-- PolygonOverlapsExisting (level-editor sector-drawing safety net): scoped in
+-- a do-block, see the earlier note on the 200-local-register ceiling. Now
+-- implemented via a genuine interior-point (ear-clipping seed) rather than
+-- any point-sampling heuristic — three earlier point-sampling approaches
+-- (whole-polygon centroid, own vertices, inset edge points) each
+-- false-positived on a different ordinary "connect two sectors" shape,
+-- because every one of them could test a point exactly ON the new polygon's
+-- own boundary, which is also exactly where it touches the sector it's
+-- connecting to. These 8 cases cover every false-positive found across that
+-- investigation, so this bug class can't silently regress again.
+do
+	local docOv = SectorDocument.new("PolygonOverlap")
+	docOv:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {100,0}, {100,100}, {0,100} } })
+	-- L-shaped connector wrapping the existing sector's bottom-right corner —
+	-- an ordinary non-overlapping "connect two rooms with a bend" shape.
+	-- Its vertex-average centroid (73.3, 73.3) falsely lands INSIDE the
+	-- existing sector — the first false-positive this check had.
+	check(not SectorEditPicking2D.PolygonOverlapsExisting(docOv,
+		{ {100,0}, {120,0}, {120,120}, {0,120}, {0,100}, {100,100} }),
+		"polygonoverlap: an L-shaped connector wrapping an existing sector's corner is not a false-positive overlap")
+	-- Fully inside the existing sector, no shared vertices at all.
+	check(SectorEditPicking2D.PolygonOverlapsExisting(docOv,
+		{ {20,20}, {80,20}, {80,80}, {20,80} }),
+		"polygonoverlap: a sector fully inside an existing one is caught")
+	-- Partial overlap — genuinely overlaps but none of ITS OWN edge
+	-- midpoints happen to fall inside the existing sector (they land exactly
+	-- on ITS boundary lines instead).
+	check(SectorEditPicking2D.PolygonOverlapsExisting(docOv,
+		{ {50,50}, {150,50}, {150,150}, {50,150} }),
+		"polygonoverlap: a partial overlap is caught even when no edge midpoint lands inside")
+	-- Simple adjacent room sharing a full wall — the ordinary case.
+	check(not SectorEditPicking2D.PolygonOverlapsExisting(docOv,
+		{ {100,0}, {200,0}, {200,100}, {100,100} }),
+		"polygonoverlap: a simple adjacent room sharing a wall is not flagged")
+	-- Two rooms touching only at a shared CORNER (diagonal) — testing a
+	-- polygon's own vertex directly hits SectorAt's ray-cast tie at that
+	-- exact point (confirmed empirically that a rectangle's own first
+	-- vertex can misclassify as "inside itself"), which used to refuse
+	-- EVERY connection sharing so much as a single corner.
+	check(not SectorEditPicking2D.PolygonOverlapsExisting(docOv,
+		{ {100,100}, {200,100}, {200,200}, {100,200} }),
+		"polygonoverlap: two rooms sharing only a corner vertex is not a false-positive overlap")
+end
+do
+	-- Realistic single-giant-sector map (mirrors SectorFlat's actual shape:
+	-- one huge outer rectangle) — the specific repro reported this round:
+	-- extending the map by drawing a shape whose base runs exactly along an
+	-- existing wall false-positived for one wall direction (top, y=16) but
+	-- not another (right, x=1904) with the inset-edge-point approach, since
+	-- an entire new EDGE running along an axis-aligned existing wall keeps
+	-- every sampled point exactly on that boundary line regardless of inset.
+	local docFlat = SectorDocument.new("FlatLike")
+	docFlat:Sector({ floorZ = 0, ceilZ = 16, points = { {16,16}, {1904,16}, {1904,528}, {16,528} } })
+	check(not SectorEditPicking2D.PolygonOverlapsExisting(docFlat,
+		{ {500,16}, {600,16}, {550,-50} }),
+		"polygonoverlap: a triangle extending past the map's top wall is not flagged (this round's exact repro)")
+	check(not SectorEditPicking2D.PolygonOverlapsExisting(docFlat,
+		{ {1904,16}, {2000,16}, {2000,116}, {1904,116} }),
+		"polygonoverlap: extending past the right wall is not flagged")
+	check(SectorEditPicking2D.PolygonOverlapsExisting(docFlat,
+		{ {200,200}, {250,200}, {250,250}, {200,250} }),
+		"polygonoverlap: a box genuinely on open interior floor is still caught")
+end
+
+-- ============================================================
+-- SnapToGrid (level-editor grid-snap quality-of-life setting): scoped in a
+-- do-block, see the earlier note on the 200-local-register ceiling.
+-- ============================================================
+do
+	local sx, sy = SectorEditPicking2D.SnapToGrid(5, 5, 0)
+	check(sx == 5 and sy == 5, "snaptogrid: gridSize <= 0 means off, returns the input unchanged")
+
+	local nx, ny = SectorEditPicking2D.SnapToGrid(5, 5, -16)
+	check(nx == 5 and ny == 5, "snaptogrid: a negative gridSize is also treated as off")
+
+	local ax, ay = SectorEditPicking2D.SnapToGrid(5, 11, 16)
+	check(ax == 0 and ay == 16, "snaptogrid: rounds each axis independently to the nearest multiple of gridSize")
+
+	local bx, by = SectorEditPicking2D.SnapToGrid(24, 24, 16)
+	check(bx == 32 and by == 32, "snaptogrid: rounds UP when exactly at the midpoint (floor(v+0.5) round-half-up, matches roundPx's own convention)")
+
+	local cx, cy = SectorEditPicking2D.SnapToGrid(-5, -11, 16)
+	check(cx == 0 and cy == -16, "snaptogrid: negative coordinates snap correctly too")
+
+	local dx, dy = SectorEditPicking2D.SnapToGrid(33, 33, 16)
+	check(dx == 32 and dy == 32, "snaptogrid: a point already near a grid line snaps to it, not past it")
+end
+
+-- ============================================================
+-- AddHole / SectorAtInteriorOf (level-editor "Draw Hole" tool — solid
+-- pillars/columns, or room-within-a-room if a matching sector is separately
+-- authored over the same points): scoped in a do-block, see the earlier
+-- note on the 200-local-register ceiling.
+-- ============================================================
+do
+	local docHole = SectorDocument.new("HoleTest")
+	local secHole = docHole:Sector({
+		floorZ = 0, ceilZ = 16, wallTex = "roomwall",
+		points = { {0,0}, {200,0}, {200,200}, {0,200} },
+	})
+
+	check(SectorEditPicking2D.SectorAtInteriorOf(docHole, { {80,80}, {120,80}, {120,120}, {80,120} }) == secHole,
+		"sectoratinteriorof: a shape inside the existing sector resolves to its id")
+	check(SectorEditPicking2D.SectorAtInteriorOf(docHole, { {500,500}, {540,500}, {540,540}, {500,540} }) == nil,
+		"sectoratinteriorof: a shape outside every sector resolves to nil")
+
+	local hi = docHole:AddHole(secHole, { {80,80}, {120,80}, {120,120}, {80,120} })
+	check(hi == 1, "addhole: first hole on a sector gets index 1")
+	local secRec = docHole:GetSector(secHole)
+	check(secRec.holes ~= nil and #secRec.holes == 1 and #secRec.holes[1] == 4,
+		"addhole: the hole loop is recorded on the sector with 4 vertices")
+
+	check(SectorEditPicking2D.SectorAtInteriorOf(docHole, { {90,90}, {110,90}, {110,110}, {90,110} }) == nil,
+		"sectoratinteriorof: a shape overlapping an EXISTING hole resolves to nil (SectorAt already excludes hole area)")
+
+	local okHoleCompile, mapOrErrHole = pcall(function() return SectorMap.new(docHole:Compile()) end)
+	check(okHoleCompile, "addhole: a sector with a bare hole (no matching sector) still compiles cleanly: " .. tostring(mapOrErrHole))
+	if okHoleCompile then
+		local geoHole = SectorGeometry.Build(mapOrErrHole)
+		check(#geoHole.walls == 8, "addhole: 4 outer walls + 4 pillar walls, all one-sided")
+		local totalArea = 0
+		for _, tri in ipairs(geoHole.sectors[secHole].tris) do
+			local x1, y1, x2, y2, x3, y3 = tri[1], tri[2], tri[3], tri[4], tri[5], tri[6]
+			totalArea += math.abs((x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1)) / 2
+		end
+		check(math.abs(totalArea - (200 * 200 - 40 * 40)) < 0.01,
+			"addhole: floor triangulation excludes the hole's area exactly (200x200 - 40x40)")
+	end
+end
+
+-- ============================================================
+-- SectorEditDefaults (level-editor creation tooling): pure default-field
+-- builders, one per creation kind — the single source of truth both the 2-D
+-- overlay and FP creation call sites read from.
+-- ============================================================
+local defObj = SectorEditDefaults.Object(10, 20)
+check(defObj.type == "test_object" and defObj.x == 10 and defObj.y == 20,
+	"defaults: Object defaults to the only Sprites entry with a real asset")
+local defEmit = SectorEditDefaults.Emitter(5, 6)
+check(defEmit.x == 5 and defEmit.y == 6 and defEmit.radius == 6 and defEmit.intensity == 1,
+	"defaults: Emitter matches GameManager's own (radius or 6)/(intensity or 1) fallback constants")
+local defInt = SectorEditDefaults.Interactable(1, 2)
+check(defInt.x == 1 and defInt.y == 2 and type(defInt.dialogue) == "table" and #defInt.dialogue >= 1,
+	"defaults: Interactable includes a non-empty placeholder dialogue array")
+local defExit = SectorEditDefaults.Exit(3, 4)
+check(defExit.x == 3 and defExit.y == 4 and defExit.spawnX == 3 and defExit.spawnY == 4 and defExit.targetMap == nil,
+	"defaults: Exit spawns at its own placement point with targetMap left for the panel to fill in")
+local defDecal = SectorEditDefaults.Decal(6, 7, 42)
+check(defDecal.surface == "floor" and defDecal.sectorId == 42 and defDecal.width == 16 and defDecal.height == 16
+	and defDecal.tex == nil,
+	"defaults: Decal defaults to a floor decal one tile square, tex nil when the caller doesn't supply one")
+do
+	-- Scoped in a do-block (not another top-level local) — the flat test
+	-- chunk was already at Luau's 200-local-register ceiling; every
+	-- top-level `local` here lives for the rest of the file since nothing
+	-- ever closes its scope, so a bare `local defDecalTex = ...` tipped the
+	-- whole script over the limit ("Out of local registers"). Locals
+	-- declared inside a do/end free their register when the block ends.
+	local defDecalTex = SectorEditDefaults.Decal(6, 7, 42, "rbxassetid://123")
+	check(defDecalTex.tex == "rbxassetid://123",
+		"defaults: Decal carries a caller-supplied tex through (e.g. the containing sector's own floorTex)")
+end
+local defSecFresh = SectorEditDefaults.Sector({ {0,0}, {1,1} }, nil)
+check(defSecFresh.floorZ == 0 and defSecFresh.ceilZ == 16 and defSecFresh.points ~= nil,
+	"defaults: Sector with no inheritance falls back to the codebase's own 0/16 baseline")
+local defSecInherit = SectorEditDefaults.Sector({ {0,0} }, { floorZ = 10, ceilZ = 50, floorTex = "f", ceilTex = "c", wallTex = "w", light = 0.5 })
+check(defSecInherit.floorZ == 10 and defSecInherit.ceilZ == 50 and defSecInherit.floorTex == "f"
+	and defSecInherit.wallTex == "w" and defSecInherit.light == 0.5,
+	"defaults: Sector inherits floorZ/ceilZ/textures/light from the currently-selected sector when given one")
+
+-- ============================================================
+-- "Draw Room" composition (level-editor R tool: a hole PAIRED with a second
+-- sector authored over the identical points, so the interior is
+-- independently selectable/editable — unlike a bare hole (H), which has no
+-- selectable entity of its own). AddHole, :Sector(), and
+-- SectorEditDefaults.Sector's inherit path are each already exercised
+-- individually above; this verifies the SPECIFIC composition the R keybind
+-- performs (SectorEditOverlay:_toggleDrawRoom) actually welds into a proper
+-- two-sided room-within-a-room instead of, say, two independent
+-- nearly-coincident loops (the T-junction failure mode _resolveDrawPoint's
+-- own header warns about). Scoped in a do-block, see the earlier note on the
+-- 200-local-register ceiling.
+-- ============================================================
+do
+	local docRoom = SectorDocument.new("RoomTest")
+	local parentId = docRoom:Sector({
+		floorZ = 0, ceilZ = 64, wallTex = "roomwall", floorTex = "roomfloor", light = 2,
+		points = { {0,0}, {200,0}, {200,200}, {0,200} },
+	})
+	local roomPoints = { {80,80}, {120,80}, {120,120}, {80,120} }
+
+	docRoom:AddHole(parentId, roomPoints)
+	local parentRec = docRoom:GetSector(parentId)
+	local innerId = docRoom:Sector(SectorEditDefaults.Sector(roomPoints, parentRec))
+
+	check(innerId ~= parentId, "draw room: the paired sector gets its own distinct sector id, separate from the parent")
+	local innerRec = docRoom:GetSector(innerId)
+	check(innerRec.wallTex == "roomwall" and innerRec.floorTex == "roomfloor" and innerRec.light == 2,
+		"draw room: the paired sector inherits the parent's texture/light fields at creation time")
+
+	-- Freshly created, same floorZ/ceilZ as the parent — should compile to a
+	-- fully OPEN boundary (no wall geometry at the shared edges at all), the
+	-- same "invisible until you edit it" starting point every sector created
+	-- via SectorEditDefaults' inherit path already has.
+	do
+		local ok, mapOrErr = pcall(function() return SectorMap.new(docRoom:Compile()) end)
+		check(ok, "draw room: hole + matching-height paired sector compiles cleanly: " .. tostring(mapOrErr))
+		if ok then
+			local geo = SectorGeometry.Build(mapOrErr)
+			check(#geo.walls == 4, "draw room: matching heights on both sides of the shared boundary produce zero step walls (4 outer walls only)")
+			-- geo.sectors is indexed by COMPILED order, not document sector id
+			-- (they only coincide by luck for a single-sector document) —
+			-- parentId/innerId were authored in that order (:Sector() calls in
+			-- sequence), and SectorMapBuilder assigns compiled indices in call
+			-- order (docToCompiledIndex's own established convention), so the
+			-- paired sector is compiled index 2 here, not innerId itself.
+			local innerArea = 0
+			for _, tri in ipairs(geo.sectors[2].tris) do
+				local x1, y1, x2, y2, x3, y3 = tri[1], tri[2], tri[3], tri[4], tri[5], tri[6]
+				innerArea += math.abs((x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1)) / 2
+			end
+			check(math.abs(innerArea - 40 * 40) < 0.01, "draw room: the paired sector's own floor triangulates to exactly its authored 40x40 area")
+		end
+	end
+
+	-- Now edit the paired sector's height — exactly what the property
+	-- panel's floorZ field does once selected — the actual "pit"/"short
+	-- wall"/"raised pedestal" use case this tool exists for: raising its
+	-- floor above the parent's creates a step wall around it.
+	docRoom:SetSectorHeights(innerId, 32, 64)
+	do
+		local ok, mapOrErr = pcall(function() return SectorMap.new(docRoom:Compile()) end)
+		check(ok, "draw room: paired sector with an edited (raised) floor still compiles cleanly: " .. tostring(mapOrErr))
+		if ok then
+			local geo = SectorGeometry.Build(mapOrErr)
+			check(#geo.walls == 8, "draw room: a raised floor produces exactly 4 lower step walls (4 outer + 4 step)")
+			for _, w in ipairs(geo.walls) do
+				if w.two then
+					check(w.z0 == 0 and w.z1 == 32, "draw room: the step wall spans exactly the floor-height difference between the two sectors")
+				end
+			end
+		end
+	end
+end
+
+-- ============================================================
+-- TranslatePoints (level-editor copy/paste): scoped in its own do-block, see
+-- the earlier note on the 200-local-register ceiling — split into several
+-- SMALL top-level do-blocks rather than one big one so each fully frees its
+-- locals before the next starts (a single large block with several nested
+-- fixtures tipped the whole file over the ceiling even though every local in
+-- it was already do-scoped).
+-- ============================================================
+do
+	local basic = SectorEditPicking2D.TranslatePoints({ {0, 0}, {10, 10} }, 5, -5)
+	check(basic[1][1] == 5 and basic[1][2] == -5 and basic[2][1] == 15 and basic[2][2] == 5,
+		"translatepoints: shifts every plain point by (dx,dy)")
+
+	local shifted = SectorEditPicking2D.TranslatePoints(
+		{ { 0, 0, wallTex = "brick", offsetU = 3, offsetV = 4 } }, 100, 200)
+	check(shifted[1][1] == 100 and shifted[1][2] == 200,
+		"translatepoints: shifts x,y even when the point also carries override fields")
+	check(shifted[1].wallTex == "brick" and shifted[1].offsetU == 3 and shifted[1].offsetV == 4,
+		"translatepoints: preserves wallTex/offsetU/offsetV untouched through translation")
+end
+
+-- ============================================================
+-- GetLoopPoints (level-editor copy/paste): own do-block, see above.
+-- ============================================================
+do
+	local docLoop = SectorDocument.new("LoopPointsTest")
+	local secLoop = docLoop:Sector({
+		floorZ = 0, ceilZ = 16, wallTex = "roomwall",
+		points = { {0,0}, {100,0}, {100,100}, {0,100} },
+	})
+	docLoop:SetEdgeTexture(secLoop, 2, "wall", "special", nil)
+	docLoop:SetEdgeOffset(secLoop, 2, 7, 9, nil)
+	local outerPts = docLoop:GetLoopPoints(secLoop, nil)
+	check(#outerPts == 4 and outerPts[1][1] == 0 and outerPts[1][2] == 0,
+		"getlooppoints: outer loop resolves to plain {x,y} points in loop order")
+	check(outerPts[2].wallTex == "special" and outerPts[2].offsetU == 7 and outerPts[2].offsetV == 9,
+		"getlooppoints: a SetEdgeTexture/SetEdgeOffset override lands on the correct point index")
+	check(outerPts[1].wallTex == nil, "getlooppoints: a point with no override carries no override fields")
+
+	local hi = docLoop:AddHole(secLoop, { {20,20}, {40,20}, {40,40}, {20,40} })
+	docLoop:SetEdgeTexture(secLoop, 1, "wall", "pillarside", hi)
+	local holePts = docLoop:GetLoopPoints(secLoop, hi)
+	check(#holePts == 4 and holePts[1][1] == 20 and holePts[1][2] == 20,
+		"getlooppoints: a hole loop resolves the same way via the holeIndex argument")
+	check(holePts[1].wallTex == "pillarside", "getlooppoints: a hole's own edge override round-trips too")
+end
+
+-- ============================================================
+-- Paste-equivalence sanity check (level-editor copy/paste): the actual
+-- copy/paste code path (build a fresh sector+hole from GetLoopPoints/
+-- TranslatePoints output) produces geometry matching the original shifted by
+-- (dx,dy) — the closest a headless test gets to validating copy/paste
+-- without SectorEditOverlay's Roblox-only input plumbing. Self-contained
+-- (rebuilds its own fixture rather than reusing the previous block's locals,
+-- which are already out of scope) — own do-block, see above.
+-- ============================================================
+do
+	local docOrig = SectorDocument.new("PasteEquivOrig")
+	local origId = docOrig:Sector({
+		floorZ = 0, ceilZ = 16, wallTex = "roomwall",
+		points = { {0,0}, {100,0}, {100,100}, {0,100} },
+	})
+	docOrig:AddHole(origId, { {20,20}, {40,20}, {40,40}, {20,40} })
+	local outerPts = docOrig:GetLoopPoints(origId, nil)
+	local holePts = docOrig:GetLoopPoints(origId, 1)
+
+	local dx, dy = 500, 300
+	local docPaste = SectorDocument.new("PasteEquivTest")
+	local pastedId = docPaste:Sector({
+		floorZ = 0, ceilZ = 16, wallTex = "roomwall",
+		points = SectorEditPicking2D.TranslatePoints(outerPts, dx, dy),
+	})
+	docPaste:AddHole(pastedId, SectorEditPicking2D.TranslatePoints(holePts, dx, dy))
+	local okPaste, mapOrErrPaste = pcall(function() return SectorMap.new(docPaste:Compile()) end)
+	check(okPaste, "paste-equivalence: a fresh sector+hole built from translated GetLoopPoints output compiles cleanly: "
+		.. tostring(mapOrErrPaste))
+	if okPaste then
+		local geoPaste = SectorGeometry.Build(mapOrErrPaste)
+		check(#geoPaste.walls == 8, "paste-equivalence: pasted sector+hole compiles to the same 8-wall shape as the original")
+		local totalArea = 0
+		for _, tri in ipairs(geoPaste.sectors[1].tris) do
+			totalArea += math.abs((tri[3] - tri[1]) * (tri[6] - tri[2]) - (tri[5] - tri[1]) * (tri[4] - tri[2])) / 2
+		end
+		check(math.abs(totalArea - (100 * 100 - 20 * 20)) < 0.01,
+			"paste-equivalence: the pasted sector's floor area matches the original exactly (100x100 - 20x20)")
+	end
+end
+
+-- ============================================================
 -- SectorPicking3D (editor Phase 6): pure ray-vs-geometry picking against
 -- compiled SectorGeometry — floor/ceiling triangles and wall quads, without
 -- touching CanQuery on any Roblox instance.
@@ -731,6 +1425,69 @@ check(hitNorth ~= nil and hitNorth.kind == "wall" and math.abs(hitNorth.y - 64) 
 	"picking3d: ray toward the south wall hits it at y=64")
 check(hitEast.linedefIndex ~= hitNorth.linedefIndex,
 	"picking3d: two different walls report two different linedefIndex values")
+
+-- ============================================================
+-- SectorPicking3D entity/decal picking (editor Phase 14): objects/emitters/
+-- interactables/exits via a ray-sphere test, decals (floor AND wall) by
+-- reusing SectorGeometry.DecalQuad — both report the live document id as
+-- `docId` (SectorDocument:Compile()'s _docId passthrough), so editor
+-- selection needs no further correlation step.
+-- ============================================================
+local doc3e = SectorDocument.new("Doc3DEntities")
+-- Two adjacent same-height sectors sharing edge x=64 — a matched-height
+-- two-sided portal generates NO wall quad there (SectorGeometry.Build only
+-- emits a wall entry when floorZ/ceilZ differ), so a wall decal anchored to
+-- that edge can be hit without a competing bare-wall triangle at the same
+-- distance.
+local secA = doc3e:Sector({ floorZ = 0, ceilZ = 64, points = { {0,0}, {64,0}, {64,128}, {0,128} } })
+doc3e:Sector({ floorZ = 0, ceilZ = 64, points = { {64,0}, {128,0}, {128,128}, {64,128} } })
+local objId3d = doc3e:AddObject({ type = "test_object", x = 32, y = 64 })
+local emitterId3d = doc3e:AddEmitter({ x = 100, y = 64, radius = 4, intensity = 0.5 })
+doc3e:AddDecal({ surface = "floor", sectorId = secA, x = 20, y = 20, width = 8, height = 8, tex = "d" })
+-- Wall decal anchored to secA's edge 2 ((64,0)->(64,128), the shared
+-- portal), placed well clear of the object/emitter (both at y=64):
+-- u=10,width=8 -> spans y=10..18; v=2,height=8 -> spans z=2..10.
+doc3e:AddDecal({ surface = "wall", sectorId = secA, edgePos = 2, u = 10, v = 2, width = 8, height = 8, tex = "d" })
+local map3e = SectorMap.new(doc3e:Compile())
+local floorDecalId, wallDecalId = map3e.data.decals[1]._docId, map3e.data.decals[2]._docId
+
+-- Object at (32,64), floorZ=0 -> sphere center (32,64,8), radius 6. A
+-- straight-down ray through its exact x,y hits the TOP of the sphere first
+-- (distance = 12 - 6 = 6), well before the floor 12 px further down.
+local hitObj = SectorPicking3D.Cast(map3e, 32, 64, 20, 0, 0, -1, 100)
+check(hitObj ~= nil and hitObj.kind == "object" and hitObj.docId == objId3d
+	and math.abs(hitObj.distance - 6) < 0.01,
+	"picking3d: straight-down ray hits the object sphere before the floor")
+
+-- Entity closer than the far wall wins over it (object at x=32 inside a
+-- sector whose east wall is at x=128; a horizontal ray from x=0 at the
+-- object's own height hits the object at t~32, well short of the wall at
+-- t~128 — confirms the shared nearest-t-wins resolution correctly prefers
+-- a genuinely closer hit regardless of kind).
+local hitObjVsWall = SectorPicking3D.Cast(map3e, 0, 64, 8, 1, 0, 0, 200)
+check(hitObjVsWall ~= nil and hitObjVsWall.kind == "object" and hitObjVsWall.docId == objId3d,
+	"picking3d: an entity closer than a farther wall wins on distance")
+
+-- Emitter at (100,64) in the east sector — same sphere test, different kind.
+local hitEmitter = SectorPicking3D.Cast(map3e, 100, 64, 20, 0, 0, -1, 100)
+check(hitEmitter ~= nil and hitEmitter.kind == "emitter" and hitEmitter.docId == emitterId3d,
+	"picking3d: straight-down ray hits the emitter sphere")
+
+-- Floor decal at (20,20): ties with the bare floor triangle at the same
+-- distance (20) — decals are tested first, so the tie resolves in its favor.
+local hitFloorDecal = SectorPicking3D.Cast(map3e, 20, 20, 20, 0, 0, -1, 100)
+check(hitFloorDecal ~= nil and hitFloorDecal.kind == "decal" and hitFloorDecal.docId == floorDecalId,
+	"picking3d: a floor decal wins its exact tie against the bare floor beneath it")
+
+-- Wall decal anchored to the CLEAN portal at x=64 (no competing wall quad
+-- exists there at all, matched-height sectors) — a ray at y=12,z=8 (inside
+-- the decal's y=10..18, z=2..10 footprint, offset off-center so it doesn't
+-- land exactly on the quad's a->c triangle-split diagonal, and well clear of
+-- the object/emitter at y=64) hits only the decal.
+local hitWallDecal = SectorPicking3D.Cast(map3e, 32, 12, 8, 1, 0, 0, 100)
+check(hitWallDecal ~= nil and hitWallDecal.kind == "decal" and hitWallDecal.docId == wallDecalId
+	and math.abs(hitWallDecal.distance - 32) < 0.01,
+	"picking3d: a wall decal on a clean (no-wall-quad) portal is hit directly")
 
 -- ============================================================
 -- Commit-pipeline safety (editor Phase 7): a document mutation that leaves

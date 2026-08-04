@@ -21,7 +21,7 @@ local THUMB_SIZE = 60
 local PAD        = 30
 local BTN_SIZE   = 64
 local BTN_GAP    = 12
-local Z_INDEX    = 40   -- above HUD (20) and minimap (50? we sit just below); pause (85) still covers us
+local Z_INDEX    = 40   -- above HUD (20), below SectorMinimap (49); pause (85) still covers us
 
 local function makeButton(parent, name, label, rightInset, bottomInset)
 	local b = Instance.new("TextButton")

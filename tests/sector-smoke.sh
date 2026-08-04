@@ -27,11 +27,17 @@ trap 'rm -f "$OUT"' EXIT
 	echo 'local SectorEditPicking2D = (function()'
 	cat "$TD/Core/SectorEditPicking2D.luau"
 	echo 'end)()'
+	echo 'local SectorEditDefaults = (function()'
+	cat "$TD/Core/SectorEditDefaults.luau"
+	echo 'end)()'
 	echo 'local SectorMap = (function()'
 	grep -v '^--!' "$TD/Core/SectorMap.luau"
 	echo 'end)()'
 	echo 'local SectorMover = (function()'
 	grep -v '^--!' "$TD/Core/SectorMover.luau"
+	echo 'end)()'
+	echo 'local SectorAcoustics = (function()'
+	grep -v '^--!' "$TD/Core/SectorAcoustics.luau"
 	echo 'end)()'
 	echo 'local SectorGeometry = (function()'
 	grep -v '^--!' "$TD/Core/SectorGeometry.luau"
