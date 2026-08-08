@@ -29,7 +29,7 @@ local Sounds = {}
 
 Sounds["test_scream"] = {
 	name   = "Test Scream",
-	asset  = "rbxassetid://134174568137329",
+	asset  = "rbxassetid://109369741859638",
 	looped = false,
 	volume = 1,
 }
@@ -43,28 +43,28 @@ Sounds["test_loop"] = {
 
 Sounds["ui_interact"] = {
 	name   = "UI Interact Blip",
-	asset  = "rbxassetid://YOUR_INTERACT_SOUND_ID_HERE",
+	asset  = "rbxassetid://6351509719",
 	looped = false,
 	volume = 0.8,
 }
 
 Sounds["ui_advance"] = {
 	name   = "UI Dialogue Advance",
-	asset  = "rbxassetid://YOUR_ADVANCE_SOUND_ID_HERE",
+	asset  = "rbxassetid://70853056321940",
 	looped = false,
 	volume = 0.6,
 }
 
 Sounds["map_transition"] = {
 	name   = "Map Transition",
-	asset  = "rbxassetid://YOUR_TRANSITION_SOUND_ID_HERE",
+	asset  = "rbxassetid://125209584906878",
 	looped = false,
 	volume = 0.9,
 }
 
 Sounds["music_theme_a"] = {
 	name   = "Theme A",
-	asset  = "rbxassetid://YOUR_MUSIC_ASSET_ID_HERE",
+	asset  = "rbxassetid://135768960171473",
 	looped = true,
 	volume = 0.5,
 	music  = true,

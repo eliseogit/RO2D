@@ -11,7 +11,7 @@
 local SectorDocument = require(script.Parent.Parent.Core.SectorDocument)
 
 local B = SectorDocument.new("SectorFlat")
-
+B:SetMusic("music_theme_a")
 B:Sector({
 	ceilTex = "rbxassetid://92767799073559",
 	ceilZ = 24,
@@ -116,7 +116,7 @@ B:Sector({
 	wallTex = "rbxassetid://92767799073559",
 })
 
-return B:Compile({
+local compiled = B:Compile({
 	emitters = {
 		{
 			intensity = 1,
@@ -145,3 +145,6 @@ return B:Compile({
 	spawnX = 480,
 	spawnY = 272,
 }) 
+
+compiled._document = B
+return compiled

@@ -291,7 +291,7 @@ function SectorEditOverlay:_connectInput()
 	local canvas = self._canvas
 
 	local function onInputBegan(input, gameProcessed)
-		if input.UserInputType == Enum.UserInputType.Keyboard then
+		--if input.UserInputType == Enum.UserInputType.Keyboard then
 			-- Temporary diagnostic (2026-07): O/I placed nothing, and didn't
 			-- even reach _createAtMouse's own print. Root cause found:
 			-- Roblox's default camera scripts bind O/I to zoom out/in, and
@@ -301,9 +301,9 @@ function SectorEditOverlay:_connectInput()
 			-- actually landed — gameProcessed should now read false for O/I
 			-- here; if it still doesn't, this pinpoints exactly where it's
 			-- still being eaten instead of requiring another guess.
-			print(string.format("[TDFrame] raw input (overlay): %s gameProcessed=%s containerVisible=%s",
-				tostring(input.KeyCode), tostring(gameProcessed), tostring(self._container.Visible)))
-		end
+		--	print(string.format("[TDFrame] raw input (overlay): %s gameProcessed=%s containerVisible=%s",
+		--		tostring(input.KeyCode), tostring(gameProcessed), tostring(self._container.Visible)))
+		--end
 		if gameProcessed or not self._container.Visible then return end
 		if input.UserInputType == Enum.UserInputType.MouseButton3 then
 			self._panning       = true

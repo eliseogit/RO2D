@@ -168,8 +168,9 @@ Sprites["test_object"] = {
 	collision    = true,
 	collider     = { width = 10, height = 10, offsetX = 0, offsetY = 0 },
 	interactable = true,
-	dialogue     = {"Raaa ee aa"},
-	sound        = "test_loop",
+	dialogue     = {"Why was 6 afraid of 7?", "7 8 9!", "AHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH"},
+	sound        = "test_scream",
+	onInteract	 = function() print("I can execute functions too!") end
 }
 
 return Sprites

@@ -650,7 +650,7 @@ function GameManager.Init()
 	titleLabel.TextColor3             = Color3.fromRGB(255, 255, 255)
 	titleLabel.Font                   = Enum.Font.Code
 	titleLabel.TextSize               = 36
-	titleLabel.Text                   = "2D Project"
+	titleLabel.Text                   = "RO2D: DEMO"
 	titleLabel.ZIndex                 = 91
 	titleLabel.Parent                 = titleFrame
 
@@ -1589,7 +1589,8 @@ function GameManager.Init()
 	end)
 
 	UserInputService.InputBegan:Connect(function(input, gp)
-		if input.UserInputType == Enum.UserInputType.Keyboard then
+		-- Temporary disable (2026-08): No need for it at the moment.
+		--if input.UserInputType == Enum.UserInputType.Keyboard then
 			-- Temporary diagnostic (2026-07): O/I placed nothing and didn't
 			-- even reach createAtFpHit's own print. Root cause found:
 			-- Roblox's default camera scripts bind O/I to zoom out/in, and
@@ -1599,9 +1600,9 @@ function GameManager.Init()
 			-- confirming that actually landed — `gp` should now read false
 			-- for O/I here; if it still doesn't, this pinpoints exactly
 			-- where it's still being eaten instead of requiring another guess.
-			print(string.format("[TDFrame] raw input (main): %s gameProcessed=%s",
-				tostring(input.KeyCode), tostring(gp)))
-		end
+			--print(string.format("[TDFrame] raw input (main): %s gameProcessed=%s",
+			--	tostring(input.KeyCode), tostring(gp)))
+		--end
 		if gp then return end
 		local cur = stateMachine:GetCurrent()
 		if input.KeyCode == Enum.KeyCode.Q then
