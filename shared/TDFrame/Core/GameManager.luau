@@ -181,10 +181,14 @@ function GameManager.Init()
 	-- The level editor is an in-game mode, not a Studio plugin, so it must be
 	-- structurally absent from a published game rather than merely hidden.
 	-- IS_STUDIO gates BOTH the "editing" state's registration below AND the
-	-- B keybind that enters it — registration alone isn't enough, since
-	-- GameStateMachine:Enter() sets _current even for an unregistered name,
-	-- which would silently freeze onUpdate forever if B fired in a live
-	-- game with no matching registration.
+	-- B keybind that enters it. The keybind gate is defence in depth, not the
+	-- safety net it once was: GameStateMachine:Enter() used to set _current
+	-- even for an unregistered name, which silently froze onUpdate forever if
+	-- B fired in a live game. Enter() now validates the destination before
+	-- exiting the current state and returns false instead (2026-08-08), so an
+	-- ungated B would warn and keep playing rather than wedge the client. The
+	-- gate stays because the editor should be structurally absent from a
+	-- published game, not merely unreachable.
 	local IS_STUDIO = RunService:IsStudio()
 
 	-- This engine never wants Roblox's default third-person camera behavior
@@ -531,11 +535,37 @@ function GameManager.Init()
 
 	-- Loads `map` as the active world: physics, sprites, the 2-D raster, and —
 	-- when the FP view is live — the compiled geometry and billboards.
+	-- Resolves a spawn point, recovering from one that landed in the void (an
+	-- authored spawn the map's geometry later grew over — see SectorGauntlet,
+	-- 2026-08-08). Loud on purpose: the snap keeps the player playable, but the
+	-- map data is still wrong and someone has to fix it.
+	--
+	-- Applied ONLY at the two spawn sites (here and switchMap), never inside
+	-- SectorMover:Teleport — commitDocumentEdit teleports to the player's
+	-- CURRENT position, and an FP-editing fly camera is legitimately in the
+	-- void, so snapping there would yank the author across the map mid-edit.
+	local function resolveSpawn(map, sx, sy, label)
+		if map:GetSectorAt(sx, sy) then
+			return sx, sy
+		end
+		local nx, ny = map:NearestSectorPoint(sx, sy)
+		if not nx then
+			warn(string.format(
+				"[TDFrame] %s spawn (%s, %s) on %s is in the void and no sector is near it",
+				label, tostring(sx), tostring(sy), map.name))
+			return sx, sy
+		end
+		warn(string.format(
+			"[TDFrame] %s spawn (%s, %s) on %s is in the void — snapped to (%d, %d). Fix the map.",
+			label, tostring(sx), tostring(sy), map.name, nx, ny))
+		return nx, ny
+	end
+
 	local function enterMap(map)
 		currentMap = map
 		currentDocument = mapDocuments[mapsByName[map.name]]
 		mover = SectorMover.new(map)
-		mover:Teleport(map.data.spawnX or 0, map.data.spawnY or 0)
+		mover:Teleport(resolveSpawn(map, map.data.spawnX or 0, map.data.spawnY or 0, "map"))
 		look:SetPosition(mover:GetPosition())
 		look:SetAngle(map.data.spawnAngle or 0)
 		eyeZ = mover:GetEyeZ() / 16
@@ -1060,7 +1090,8 @@ function GameManager.Init()
 			-- The exit chooses where you arrive; enterMap spawned at the map
 			-- default, so re-place onto the exit's landing point.
 			if exit.spawnX then
-				mover:Teleport(exit.spawnX, exit.spawnY or 0)
+				local target = sectorMaps[idx]
+				mover:Teleport(resolveSpawn(target, exit.spawnX, exit.spawnY or 0, "exit"))
 				look:SetPosition(mover:GetPosition())
 				eyeZ = mover:GetEyeZ() / 16
 			end
@@ -1084,6 +1115,27 @@ function GameManager.Init()
 	-- (its own setter precedent) is the only clean hook.
 	interactionHandler:SetCueCallback(function(cue)
 		audio:PlayUI("ui_" .. cue)
+	end)
+	-- Interaction context: the table every sprite `onInteract` receives. This
+	-- is how a Config/Sprites.luau callback reaches the live audio system —
+	-- the AudioManager instance is created here and is not requirable from a
+	-- config module, so it has to be handed down.
+	interactionHandler:SetContextProvider(function(inst)
+		return {
+			sprite = inst,
+			x      = inst.x,
+			y      = inst.y,
+			-- Spatial one-shot (full occlusion/reverb treatment), defaulting to
+			-- the sprite's own map-px position; pass x/y/z to place it elsewhere.
+			PlaySound = function(key, x, y, z)
+				audio:PlayAt(key, x or inst.x, y or inst.y, z)
+			end,
+			-- Non-spatial one-shot straight onto the master bus — same path the
+			-- UI blips take. Use for cues that shouldn't attenuate with distance.
+			PlayUI = function(key)
+				audio:PlayUI(key)
+			end,
+		}
 	end)
 
 	-- 9. States.

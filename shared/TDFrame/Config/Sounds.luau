@@ -36,8 +36,15 @@ Sounds["test_scream"] = {
 
 Sounds["test_loop"] = {
 	name   = "Test Loop",
-	asset  = "rbxassetid://134174568137329",
+	asset  = "rbxassetid://1228230799",
 	looped = true,
+	volume = 0.6,
+}
+
+Sounds["i_see_u"] = {
+	name   = "Whisper: 'I see you' ",
+	asset  = "rbxassetid://136833080474934",
+	looped = false,
 	volume = 0.6,
 }
 

@@ -305,6 +305,53 @@ function SectorMap:GetSectorAt(x: number, y: number)
 	return nil
 end
 
+-- Nearest point to (x, y) that lies inside SOME sector, or nil if there is none
+-- within maxPx. Returns (x, y) unchanged when it is already in a sector.
+--
+-- Recovery helper for SPAWN placement only — a map whose authored spawn sits in
+-- the void (SectorGauntlet did, 2026-08-08: a re-authored pillar swallowed the
+-- spawn point) would otherwise drop the player into nothing, ungrounded. Callers
+-- should warn when this actually moves a point; silently relocating the player is
+-- worse than a loud map bug.
+--
+-- Deliberately a bounded square-ring scan rather than a nearest-edge projection:
+-- it needs no extra geometry and is deterministic. The FIRST ring containing any
+-- hit is scanned to completion and its euclidean-closest hit wins — returning the
+-- first hit found instead would pick an arbitrary point along that ring (every
+-- point on it shares a chebyshev distance, not a euclidean one). Not for
+-- per-frame use.
+local NEAREST_STEP = 4    -- px between probes; 1/4 tile
+function SectorMap:NearestSectorPoint(x: number, y: number, maxPx: number?)
+	if self:GetSectorAt(x, y) then
+		return x, y
+	end
+	local limit = maxPx or 256
+	for r = NEAREST_STEP, limit, NEAREST_STEP do
+		local bestX, bestY, bestD2 = nil, nil, math.huge
+		-- Probe the ring at radius r: top and bottom rows, then left and right
+		-- columns (the rows already covered the corners).
+		for d = -r, r, NEAREST_STEP do
+			for _, p in ipairs({
+				{ x + d, y - r }, { x + d, y + r },
+				{ x - r, y + d }, { x + r, y + d },
+			}) do
+				local px, py = p[1], p[2]
+				if self:GetSectorAt(px, py) then
+					local dx, dy = px - x, py - y
+					local d2 = dx * dx + dy * dy
+					if d2 < bestD2 then
+						bestX, bestY, bestD2 = px, py, d2
+					end
+				end
+			end
+		end
+		if bestX then
+			return bestX, bestY
+		end
+	end
+	return nil, nil
+end
+
 -- Floor/ceiling heights at a point (nil, nil in the void). The single-height-per-
 -- point property of the data model makes this THE height query.
 function SectorMap:GetHeightsAt(x: number, y: number)

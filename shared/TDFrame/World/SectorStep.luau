@@ -51,7 +51,10 @@ local compiled = B:Compile({
 	},
 	exits = {
 		{ x = 34,  y = 160, targetMap = "SectorFlat",     spawnX = 1860, spawnY = 272 },
-		{ x = 798, y = 160, targetMap = "SectorGauntlet", spawnX = 96,   spawnY = 96 },
+		-- spawnX was 96 until 2026-08-08: SectorGauntlet's re-authored pillar
+		-- grew over that point, so this exit landed the player in the void.
+		-- Kept in step with SectorGauntlet's own spawn.
+		{ x = 798, y = 160, targetMap = "SectorGauntlet", spawnX = 88,   spawnY = 96 },
 	},
 })
 compiled._document = B  -- the live SectorDocument, for the in-game level

@@ -62,6 +62,19 @@ function InteractionHandler:SetCueCallback(fn)
 	self._cue = fn
 end
 
+-- SetContextProvider registers fn(spriteInstance) -> ctx, the single argument
+-- handed to a sprite's `onInteract` callback. Injected for the same reason as
+-- SetCueCallback above: this handler stays unaware of the audio system (and of
+-- whatever else a future ctx exposes) — GameManager owns those live references
+-- and decides what a config-authored callback is allowed to reach.
+--
+-- Config/Sprites.luau can't require its way to the audio system: AudioManager
+-- is a class, and the live instance is constructed in GameManager.Init, so a
+-- config module has no path to it. This context table IS that path.
+function InteractionHandler:SetContextProvider(fn)
+	self._contextProvider = fn
+end
+
 function InteractionHandler:GetNearbyInteractable()
 	if self._dialogueBox:IsActive() then return nil end
 	local x, y     = self._entity:GetPosition()
@@ -129,10 +142,18 @@ function InteractionHandler:_onPressed()
 			if self._cue then
 				self._cue("interact")
 			end
+			-- onInteract receives the interaction context (SetContextProvider).
+			-- Built lazily inside the wrapper so the dialogue path resolves it
+			-- at completion time, not at press time. Callbacks written before
+			-- ctx existed take no arguments and simply ignore it.
+			local onInteract = inst.onInteract
+			local fire = onInteract and function()
+				onInteract(self._contextProvider and self._contextProvider(inst) or nil)
+			end
 			if inst.dialogue then
-				self._dialogueBox:Show(inst.dialogue, inst.onInteract)
-			elseif inst.onInteract then
-				inst.onInteract()
+				self._dialogueBox:Show(inst.dialogue, fire)
+			elseif fire then
+				fire()
 			end
 			return
 		end

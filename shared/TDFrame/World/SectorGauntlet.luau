@@ -217,7 +217,12 @@ local compiled = B:Compile({
 		},
 	},
 	spawnAngle = 0,
-	spawnX = 96,
+	-- Was (96, 96) until 2026-08-08. The hall's pillar was re-authored into a
+	-- C-shape spanning (96,80)-(192,208), which swallowed that point: it
+	-- resolved to NO sector, so entering this map (including via SectorStep's
+	-- east exit) dropped the player into the void, ungrounded. Moved to the
+	-- nearest open hall floor west of the pillar. Geometry is untouched.
+	spawnX = 88,
 	spawnY = 96,
 })
 compiled._document = B  -- the live SectorDocument, for the in-game level editor

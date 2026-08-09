@@ -24,14 +24,29 @@ check(flat:GetSectorAt(400, 100) == nil, "flat: pillar interior is void")
 check(flat:GetSectorAt(8, 8) == nil, "flat: border region is void")
 check(flat:GetSectorAt(760, 224) == 1, "flat: gap in horizontal wall is walkable")
 check(flat:GetSectorAt(700, 224) == nil, "flat: horizontal wall is solid")
-local ff, fc = flat:GetHeightsAt(480, 272)
-check(ff == 0 and fc == 16, "flat: heights are 0/16")
-check(#flat.lines == 44, "flat: 44 linedefs (outline 4 + 10 holes x 4)")
-local flatPortals = 0
-for _, L in ipairs(flat.lines) do
-	if L.twoSided then flatPortals += 1 end
+-- Heights come from the sector record rather than a literal: the map's authored
+-- ceiling moved 16 -> 24 in 681ed66, which says nothing about the engine.
+-- Linedef/wall/area counts for all three maps live in the shipped-map
+-- structural-invariant block further down, derived from the authored loops.
+do
+	local si = flat:GetSectorAt(480, 272)
+	local ff, fc = flat:GetHeightsAt(480, 272)
+	check(ff == flat.sectors[si].floorZ and fc == flat.sectors[si].ceilZ,
+		"flat: spawn heights match the sector the spawn resolves to")
 end
-check(flatPortals == 0, "flat: no portals (single sector)")
+-- SectorFlat gained a raised octagonal alcove (sector 2) in 681ed66, welded into
+-- the host sector's matching hole loop. An inner sector is fully enclosed by its
+-- host, so EVERY one of its linedefs must be a portal — if any came back
+-- one-sided the welder failed to pair that edge and the alcove would be sealed.
+do
+	local total, solid = 0, 0
+	for _, li in ipairs(flat.sectors[2].lines) do
+		total += 1
+		if not flat.lines[li].twoSided then solid += 1 end
+	end
+	check(total > 0 and solid == 0,
+		"flat: the inner alcove sector is welded to its host on every edge")
+end
 
 -- SectorStep: three rooms, two welded portals.
 check(step:GetSectorAt(160, 160) == 1, "step: A lookup")
@@ -46,8 +61,12 @@ end
 check(stepPortals == 2, "step: exactly 2 portals")
 
 -- SectorGauntlet: every feature case.
-check(g:GetSectorAt(96, 96) == 1, "gauntlet: spawn in hall")
-check(g:GetSectorAt(160, 128) == nil, "gauntlet: pillar island is void")
+-- The hall's pillar was re-authored in e7c7d79 from a 32x32 block at
+-- (144,112)-(176,144) into a C-shape spanning (96,80)-(192,208), so the probe
+-- points below moved with it. The map's own spawn is checked in the
+-- shipped-map integrity block; these two test the hall/pillar distinction.
+check(g:GetSectorAt(88, 96) == 1, "gauntlet: hall floor west of the pillar")
+check(g:GetSectorAt(104, 150) == nil, "gauntlet: pillar island is void")
 check(g:GetSectorAt(40, 260) == 1, "gauntlet: inside the 45-degree corner")
 check(g:GetSectorAt(40, 280) == nil, "gauntlet: outside the diagonal cut")
 check(g:GetSectorAt(300, 200) == nil, "gauntlet: concave notch is void")
@@ -114,16 +133,18 @@ check(r3.side == 0, "ray: vertical wall face is side 0")
 local r4 = castOne(step, 160, 160, 0, 100)
 check(math.abs(r4.distance - (800 - 160) / 16) < 0.01, "ray: marched through two portals")
 
--- Gauntlet: the 45-degree diagonal. From spawn toward (48, 272) the hit is at
--- euclidean |(-48, 176)| px (verified against y = x + 224 by hand).
-local ddx, ddy = 48 - 96, 272 - 96
-local r5 = castOne(g, 96, 96, math.atan2(ddy, ddx), 100)
+-- Gauntlet: the 45-degree diagonal, cast from open hall floor west of the
+-- pillar toward (48, 272) — the ray must reach the diagonal without clipping
+-- the pillar on the way, so the origin moved with the pillar in e7c7d79.
+local ddx, ddy = 48 - 88, 272 - 96
+local r5 = castOne(g, 88, 96, math.atan2(ddy, ddx), 100)
 check(math.abs(r5.distance - math.sqrt(ddx * ddx + ddy * ddy) / 16) < 0.01,
 	"ray: 45-degree wall hit at the exact euclidean distance")
 
 -- Gauntlet: pillar island from the west (hole loops are sector boundary too).
-local r6 = castOne(g, 100, 128, 0, 100)
-check(math.abs(r6.distance - (144 - 100) / 16) < 0.01, "ray: pillar island west face")
+-- The C-shaped pillar's west face is x=96 at this y.
+local r6 = castOne(g, 60, 150, 0, 100)
+check(math.abs(r6.distance - (96 - 60) / 16) < 0.01, "ray: pillar island west face")
 
 -- Void start (noclip outside the map): all fog, no error.
 local r7 = castOne(g, -100, -100, 0, 20)
@@ -158,12 +179,16 @@ local ev2 = rcs:CastColumns(160, 160, 0, 12)
 check(ev2.count[1] == 1 and ev2.to[1] == 2, "events: range cap records only the first portal")
 check(ev2.final[1] == 2, "events: range-capped column stays open in sector 2")
 
--- Gauntlet stair run, +X from spawn at y=96: hall -> 4 stair treads ->
--- platform (5 portals), solid at the platform's east wall x=672 (36 tiles).
+-- Gauntlet stair run, +X at y=100 from hall floor east of the pillar's inner
+-- notch: hall -> 4 stair treads -> platform (5 portals), then solid at the
+-- platform's east wall x=672. The origin sits east of the re-authored pillar
+-- (e7c7d79) so the run still starts in the hall; the expected distance is
+-- derived from that wall rather than restated as a literal.
 local rcg = SectorRaycaster.new(g, 1, math.rad(1))
-local ev3 = rcg:CastColumns(96, 96, 0, 100)
+local ev3 = rcg:CastColumns(120, 100, 0, 100)
 check(ev3.count[1] == 6 and ev3.to[6] == 0, "events: stair run = 5 portals + solid")
-check(ev3.from[6] == 6 and math.abs(ev3.d[6] - 36) < 0.01, "events: solid from platform at 36 tiles")
+check(ev3.from[6] == 6 and math.abs(ev3.d[6] - (672 - 120) / 16) < 0.01,
+	"events: solid at the platform's east wall")
 
 -- Void start: no events, closed final.
 local ev4 = rcg:CastColumns(-100, -100, 0, 20)
@@ -198,12 +223,14 @@ check(math.abs(mx - 46) < 0.5, "mover: blocked at west wall minus radius")
 check(mv:GetSector() == 1 and mv:GetZ() == 0 and mv:IsGrounded(),
 	"mover: stepped back down to sector 1 floor 0")
 
--- Pillar island (gauntlet): head-on block at the west face x=144.
+-- Pillar island (gauntlet): head-on block at the west face, which the e7c7d79
+-- re-author moved from x=144 to x=96. Expected stop is derived from that face
+-- and the mover's radius rather than restated as a literal.
 local gm = SectorMover.new(g)
-gm:Teleport(100, 128)
+gm:Teleport(60, 150)
 sim(gm, 2, 100, 0)
 mx = gm:GetPosition()
-check(math.abs(mx - 130) < 0.5, "mover: pillar blocks at face minus radius")
+check(math.abs(mx - (96 - 14)) < 0.5, "mover: pillar blocks at face minus radius")
 
 -- 45-degree wall slide: pure -X motion has a tangential component along the
 -- diagonal, so the mover slides down it into the SW corner pocket instead of
@@ -293,10 +320,12 @@ local function triAreaSum(tris)
 	return sum
 end
 
+-- SectorFlat's own floor area and wall-quad count are checked in the
+-- shipped-map structural-invariant block, derived from its authored loops —
+-- both were hard-coded literals here until 2026-08-08 and went stale when the
+-- map gained an octagonal alcove. The fixed-geometry maps below keep their
+-- literals: they are authored IN this file, so they cannot drift.
 local geoFlat = SectorGeometry.Build(flat)
--- Outer 1888 x 512 minus the ten pillar holes (36352 total).
-check(math.abs(triAreaSum(geoFlat.sectors[1].tris) - 930304) < 1, "geometry: flat floor area (rect minus 10 holes)")
-check(#geoFlat.walls == 44, "geometry: flat emits 44 one-sided wall quads")
 
 local geoStep = SectorGeometry.Build(step)
 for si = 1, 3 do
@@ -308,8 +337,11 @@ end
 check(#geoStep.walls == 11, "geometry: step emits 11 wall quads (incl. lower+upper steps)")
 
 local geoG = SectorGeometry.Build(g)
+-- Sector 1 (the hall) was re-authored in e7c7d79 and its area now comes from
+-- the shipped-map structural-invariant block. These three keep their literals:
+-- they are the cases that most directly exercise hole bridging and are still
+-- the original authored geometry.
 local expectedAreas = {
-	[1] = 68096,  -- hall: 320x256 minus notch (12288), diagonal corner (512), pillar (1024)
 	[6] = 45056,  -- platform: 192x256 minus the pit opening (4096)
 	[7] = 4096,   -- pit
 	[10] = 3072,  -- ledge 96x32
@@ -319,9 +351,23 @@ for si, area in pairs(expectedAreas) do
 		"geometry: gauntlet sector " .. si .. " area")
 end
 check(#geoG.sectors[7].tris == 2, "geometry: pit rectangle is exactly 2 triangles")
--- 37 one-sided + 9 lower steps (hall+3 stairs, 4 pit sides, ledge) + 3 upper
--- steps (hall|stair1, platform|corridor, corridor|alcove) = 49 quads.
-check(#geoG.walls == 49, "geometry: gauntlet emits 49 wall quads")
+-- Total wall-quad count is derived per map in the structural-invariant block;
+-- what is specific to this map is WHICH portals produce steps, so assert the
+-- split instead of the total.
+do
+	local lower, upper = 0, 0
+	for _, L in ipairs(g.lines) do
+		if L.twoSided then
+			local f = g.sectors[g.sidedefs[L.front].sector]
+			local b = g.sectors[g.sidedefs[L.back].sector]
+			if f.floorZ ~= b.floorZ then lower += 1 end
+			if f.ceilZ ~= b.ceilZ then upper += 1 end
+		end
+	end
+	-- 9 lower steps (hall+3 stairs, 4 pit sides, ledge) + 3 upper steps
+	-- (hall|stair1, platform|corridor, corridor|alcove).
+	check(lower == 9 and upper == 3, "geometry: gauntlet portals yield 9 lower + 3 upper steps")
+end
 
 -- ============================================================
 -- SectorMeshBuilder.BuildPlan (native-3D compiler): winding, counts, UVs.
@@ -385,12 +431,13 @@ local function trapAreaSum(traps)
 	end
 	return sum
 end
-check(math.abs(trapAreaSum(SectorGeometry.Trapezoids(g, 1)) - 68096) < 1,
-	"trapezoids: hall area (concave + diagonal + hole)")
+-- The hall and SectorFlat's main sector are covered per-sector by the
+-- shipped-map structural-invariant block (trapezoid sum vs shoelace of the
+-- authored loops); both carried stale literals here before 2026-08-08. The
+-- platform keeps its literal — an inner-PIT sector is the case most likely to
+-- expose a bad hole bridge, and its geometry has not been re-authored.
 check(math.abs(trapAreaSum(SectorGeometry.Trapezoids(g, 6)) - 45056) < 1,
 	"trapezoids: platform area minus the pit opening")
-check(math.abs(trapAreaSum(SectorGeometry.Trapezoids(flat, 1)) - 930304) < 1,
-	"trapezoids: flat rect minus 10 holes")
 
 local planG = SectorMeshBuilder.BuildPlan(g)
 local totalG = checkPlanWinding(planG, "meshplan: gauntlet winding matches normals")
@@ -881,6 +928,240 @@ do
 	local uVert, lenVert = SectorEditPicking2D.EdgeProjection(docEP, secEP, nil, 2, 70, 40)
 	check(math.abs(uVert - 40) < 0.001 and math.abs(lenVert - 64) < 0.001,
 		"edgeprojection: a vertical edge projects along its own y-span correctly")
+end
+
+-- ============================================================
+-- Map integrity: invariants every SHIPPED map must satisfy, checked against
+-- the maps themselves rather than against hard-coded coordinates. These
+-- replace the per-map magic-number fixtures that silently went stale when
+-- SectorFlat (681ed66) and SectorGauntlet (e7c7d79) were re-authored in the
+-- level editor — the point of a shipped-map test is to catch a map that is
+-- BROKEN, not one that merely changed.
+--
+-- The spawn check is not hypothetical: SectorGauntlet shipped with a spawn at
+-- (96, 96) that its re-authored pillar had grown over, so entering the map
+-- (including through SectorStep's east exit) put the player in the void.
+--
+-- Wrapper form per the register-ceiling note below.
+-- ============================================================
+do
+	local run = function()
+	local shipped = {
+		{ name = "SectorFlat", map = flat, data = FlatData },
+		{ name = "SectorStep", map = step, data = StepData },
+		{ name = "SectorGauntlet", map = g, data = GauntletData },
+	}
+	local byName = {}
+	for _, m in ipairs(shipped) do byName[m.name] = m end
+
+	for _, m in ipairs(shipped) do
+		-- A spawn in the void leaves the player ungrounded with no sector.
+		check(m.map:GetSectorAt(m.data.spawnX, m.data.spawnY) ~= nil,
+			m.name .. ": declared spawn resolves to a sector")
+		-- Every exit must name a real map AND land inside it.
+		for i, e in ipairs(m.data.exits or {}) do
+			local dest = byName[e.targetMap]
+			check(dest ~= nil,
+				string.format("%s: exit %d targets a known map (%s)", m.name, i, tostring(e.targetMap)))
+			if dest and e.spawnX then
+				check(dest.map:GetSectorAt(e.spawnX, e.spawnY or 0) ~= nil,
+					string.format("%s: exit %d lands inside %s", m.name, i, e.targetMap))
+			end
+		end
+		-- GetHeightsAt must agree with the sector record it resolves through.
+		local si = m.map:GetSectorAt(m.data.spawnX, m.data.spawnY)
+		if si then
+			local fz, cz = m.map:GetHeightsAt(m.data.spawnX, m.data.spawnY)
+			local sec = m.map.sectors[si]
+			check(fz == sec.floorZ and cz == sec.ceilZ,
+				m.name .. ": GetHeightsAt agrees with the resolved sector record")
+		end
+	end
+	end
+	run()
+end
+
+-- ============================================================
+-- Shipped-map structural invariants: properties that must hold for ANY valid
+-- map, derived from the map's own authored geometry instead of hard-coded per
+-- map. These replace a set of magic-number fixtures (44 linedefs, 930304 px²,
+-- 49 wall quads, ...) that were correct when written and became noise the
+-- moment SectorFlat and SectorGauntlet were re-authored in the level editor —
+-- they reported "the map changed", which is not a bug, while a genuinely
+-- broken weld or triangulation would look exactly the same.
+--
+-- Each rule below is an independent restatement of an engine contract, not a
+-- copy of the implementation, so a real defect still fails loudly:
+--   welder     every portal fuses TWO directed loop edges into ONE linedef
+--   wall quads one per solid face, plus one per portal step in floor or ceiling
+--   area       triangulated and trapezoid areas both equal the shoelace area
+--              of (outer loop minus holes) — a bad bridge or ear shows up here
+-- ============================================================
+do
+	local run = function()
+	local function polyArea(pts)
+		local s, n = 0, #pts
+		for i = 1, n do
+			local a, b = pts[i], pts[i % n + 1]
+			s += a[1] * b[2] - b[1] * a[2]
+		end
+		return math.abs(s) / 2
+	end
+
+	for _, entry in ipairs({
+		{ name = "SectorFlat", map = flat, data = FlatData },
+		{ name = "SectorStep", map = step, data = StepData },
+		{ name = "SectorGauntlet", map = g, data = GauntletData },
+	}) do
+		local name, m, doc = entry.name, entry.map, entry.data._document
+		local geo = SectorGeometry.Build(m)
+		local sd = m.sidedefs
+
+		-- Linedef sanity, then the two counting rules.
+		local portals, oneSided, floorSteps, ceilSteps, structural = 0, 0, 0, 0, 0
+		for _, L in ipairs(m.lines) do
+			local fs = sd[L.front] and sd[L.front].sector
+			local bs = L.back and sd[L.back] and sd[L.back].sector
+			if not fs or (L.back and not bs) or L.twoSided ~= (L.back ~= nil)
+				or (bs and bs == fs) or L.v1 > #m.vertices or L.v2 > #m.vertices then
+				structural += 1
+			end
+			if L.twoSided then
+				portals += 1
+				local f, b = m.sectors[fs], m.sectors[bs]
+				if f.floorZ ~= b.floorZ then floorSteps += 1 end
+				if f.ceilZ ~= b.ceilZ then ceilSteps += 1 end
+			else
+				oneSided += 1
+			end
+		end
+		check(structural == 0, name .. ": every linedef has valid sidedefs, vertices and twoSided flag")
+
+		local loopEdges = 0
+		for _, sid in ipairs(doc:SectorOrder()) do
+			local s = doc:GetSector(sid)
+			loopEdges += #s.loop
+			for _, h in ipairs(s.holes or {}) do loopEdges += #h end
+		end
+		check(#m.lines == loopEdges - portals,
+			string.format("%s: linedef count obeys the weld rule (%d loop edges - %d portals)",
+				name, loopEdges, portals))
+		check(#geo.walls == oneSided + floorSteps + ceilSteps,
+			string.format("%s: wall quads = %d solid + %d floor steps + %d ceiling steps",
+				name, oneSided, floorSteps, ceilSteps))
+
+		-- Areas, per sector, against an independent shoelace of the document loops.
+		local triBad, trapBad = 0, 0
+		for si, sid in ipairs(doc:SectorOrder()) do
+			local s = doc:GetSector(sid)
+			local function pts(loop)
+				local o = {}
+				for _, vid in ipairs(loop) do
+					local vx, vy = doc:GetVertex(vid)
+					o[#o + 1] = { vx, vy }
+				end
+				return o
+			end
+			local expected = polyArea(pts(s.loop))
+			for _, h in ipairs(s.holes or {}) do expected -= polyArea(pts(h)) end
+
+			local triSum = 0
+			for _, t in ipairs(geo.sectors[si].tris) do
+				triSum += math.abs((t[3] - t[1]) * (t[6] - t[2]) - (t[4] - t[2]) * (t[5] - t[1])) / 2
+			end
+			if math.abs(triSum - expected) > 1 then triBad += 1 end
+
+			local trapSum = 0
+			for _, tz in ipairs(SectorGeometry.Trapezoids(m, si)) do
+				trapSum += ((tz.xT1 - tz.xT0) + (tz.xB1 - tz.xB0)) * 0.5 * (tz.y1 - tz.y0)
+			end
+			if math.abs(trapSum - expected) > 1 then trapBad += 1 end
+		end
+		check(triBad == 0, name .. ": every sector triangulates to its exact polygon area")
+		check(trapBad == 0, name .. ": every sector's trapezoids sum to its exact polygon area")
+	end
+	end
+	run()
+end
+
+-- ============================================================
+-- GameStateMachine transition contract. Not a sector module, but pure and
+-- inlined by the harness for exactly this reason: the failure it guards against
+-- is silent. Enter() must validate the destination BEFORE exiting the current
+-- state, or an unknown name tears down the running state and leaves nothing to
+-- drive onUpdate — a frozen client with no error. Two live paths can supply an
+-- unregistered name: ForceStateTransition (server-supplied string) and the
+-- Studio-only "editing" state.
+-- ============================================================
+do
+	local run = function()
+	local log = {}
+	local function state(tag)
+		return {
+			onEnter = function(data) log[#log + 1] = tag .. ":enter:" .. tostring(data) end,
+			onExit  = function() log[#log + 1] = tag .. ":exit" end,
+			onUpdate = function(dt) log[#log + 1] = tag .. ":update:" .. tostring(dt) end,
+		}
+	end
+
+	local sm = GameStateMachine.new()
+	sm:Register("a", state("a"))
+	sm:Register("b", state("b"))
+
+	-- First Enter: no current state, so nothing may be exited.
+	check(sm:Enter("a") == true, "statemachine: entering a registered state returns true")
+	check(#log == 1 and log[1] == "a:enter:nil", "statemachine: first Enter fires onEnter only, no onExit")
+
+	-- Valid transition: onExit of the old state strictly before onEnter of the new.
+	log = {}
+	check(sm:Enter("b", "payload") == true, "statemachine: a second valid transition returns true")
+	check(log[1] == "a:exit" and log[2] == "b:enter:payload",
+		"statemachine: onExit runs before onEnter, and data reaches onEnter")
+
+	-- The regression under test: an unknown name must change NOTHING.
+	log = {}
+	check(sm:Enter("nonexistent") == false, "statemachine: an unregistered state returns false")
+	check(#log == 0, "statemachine: a rejected transition fires no callback at all")
+	check(sm:GetCurrent() == "b", "statemachine: a rejected transition leaves the current state intact")
+
+	-- And the machine must still be alive afterwards — this is the actual
+	-- user-visible symptom the old contract produced (a frozen client).
+	sm:Update(0.25)
+	check(#log == 1 and log[1] == "b:update:0.25",
+		"statemachine: Update still drives the old state after a rejected transition")
+
+	-- A state may register only some callbacks.
+	local partial = GameStateMachine.new()
+	partial:Register("bare", {})
+	check(partial:Enter("bare") == true, "statemachine: a state with no callbacks is still enterable")
+	partial:Update(0.1)
+	check(partial:GetCurrent() == "bare", "statemachine: Update on a callback-less state is a no-op")
+	end
+	run()
+end
+
+-- SectorMap:NearestSectorPoint — the spawn-recovery helper behind the warning
+-- GameManager prints when a map's authored spawn has fallen into the void.
+do
+	local run = function()
+	local doc = SectorDocument.new("DocNearest")
+	doc:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {128,0}, {128,128}, {0,128} } })
+	local m = SectorMap.new(doc:Compile({ spawnX = 64, spawnY = 64 }))
+
+	local ix, iy = m:NearestSectorPoint(64, 64)
+	check(ix == 64 and iy == 64, "nearest: a point already inside a sector is returned unchanged")
+
+	-- 20 px west of the x=0 wall: the ring scan must step back east into the room.
+	local ox, oy = m:NearestSectorPoint(-20, 64)
+	check(ox ~= nil and m:GetSectorAt(ox, oy) ~= nil, "nearest: a void point resolves to a real sector")
+	check(ox ~= nil and math.abs(ox - (-20)) <= 24 and oy == 64,
+		"nearest: the recovered point is the near one, not an arbitrary sector")
+
+	-- Far outside with a tight budget: must give up rather than search forever.
+	local fx = m:NearestSectorPoint(-5000, -5000, 64)
+	check(fx == nil, "nearest: returns nil when nothing is within maxPx")
+	end
+	run()
 end
 
 -- ============================================================
@@ -1495,14 +1776,24 @@ check(hitWallDecal ~= nil and hitWallDecal.kind == "decal" and hitWallDecal.docI
 -- pcall — exactly the mechanism GameManager.commitDocumentEdit relies on to
 -- never blank the world on a bad in-progress edit (a ghost preview never
 -- mutates the document at all; only release does, via this same path).
+--
+-- Frame-wrapped (see the register-ceiling note above): this is the LAST section
+-- in the chunk, where top-level headroom is exhausted. It ran flat until
+-- 2026-08-08, when inlining a 13th module (GameStateMachine) into the harness
+-- consumed the final register and this section stopped compiling.
 -- ============================================================
-local docBad = SectorDocument.new("DocCommitSafety")
-local sBad = docBad:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
-local secBad = docBad:GetSector(sBad)
--- Collapse an edge to zero length by dragging one vertex onto its neighbor.
-docBad:MoveVertex(secBad.loop[1], docBad:GetVertex(secBad.loop[2]))
-local okBadCommit = pcall(function() return SectorMap.new(docBad:Compile()) end)
-check(not okBadCommit, "document: a degenerate mid-edit state fails Compile()+SectorMap.new() inside a pcall")
+do
+	local run = function()
+	local docBad = SectorDocument.new("DocCommitSafety")
+	local sBad = docBad:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+	local secBad = docBad:GetSector(sBad)
+	-- Collapse an edge to zero length by dragging one vertex onto its neighbor.
+	docBad:MoveVertex(secBad.loop[1], docBad:GetVertex(secBad.loop[2]))
+	local okBadCommit = pcall(function() return SectorMap.new(docBad:Compile()) end)
+	check(not okBadCommit, "document: a degenerate mid-edit state fails Compile()+SectorMap.new() inside a pcall")
+	end
+	run()
+end
 
 if failed then
 	error("SECTOR SMOKE TESTS FAILED")

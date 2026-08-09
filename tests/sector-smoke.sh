@@ -39,6 +39,11 @@ trap 'rm -f "$OUT"' EXIT
 	echo 'local SectorAcoustics = (function()'
 	grep -v '^--!' "$TD/Core/SectorAcoustics.luau"
 	echo 'end)()'
+	# Not a sector module, but pure Luau with no requires and no Roblox globals
+	# beyond the `warn` shim above — so its transition contract is testable here.
+	echo 'local GameStateMachine = (function()'
+	grep -v '^--!' "$TD/Core/GameStateMachine.luau"
+	echo 'end)()'
 	echo 'local SectorGeometry = (function()'
 	grep -v '^--!' "$TD/Core/SectorGeometry.luau"
 	echo 'end)()'

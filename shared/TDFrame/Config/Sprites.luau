@@ -38,7 +38,24 @@
 --                           { "Hello!", "How are you?" } — a per-room obj.dialogue
 --                           override on the instance still wins when set
 --   onInteract   (function) optional callback; fires after the dialogue completes,
---                           or immediately when no dialogue is present
+--                           or immediately when no dialogue is present.
+--                           Receives ONE argument, `ctx`, the interaction
+--                           context (InteractionHandler:SetContextProvider,
+--                           built in GameManager) — a config module can't
+--                           require its way to the live AudioManager, so this
+--                           table is the path to it:
+--                             ctx.PlaySound(key, x?, y?, z?)
+--                                 spatial one-shot of a Config/Sounds.luau KEY,
+--                                 at this sprite's own position unless a map-px
+--                                 position is given; gets the same occlusion +
+--                                 reverb treatment as any world source
+--                             ctx.PlayUI(key)
+--                                 non-spatial one-shot on the master bus (no
+--                                 distance falloff) — for UI-style cues
+--                             ctx.x, ctx.y   this sprite's map-px position
+--                             ctx.sprite     the live sprite instance
+--                           Callbacks that declare no parameters keep working
+--                           unchanged — they just ignore the argument.
 --   sound        (string)   optional Config/Sounds.luau KEY (not an asset id —
 --                           same key-indirection as objects' `type` field into
 --                           THIS table): every placed object of this sprite
@@ -169,8 +186,13 @@ Sprites["test_object"] = {
 	collider     = { width = 10, height = 10, offsetX = 0, offsetY = 0 },
 	interactable = true,
 	dialogue     = {"Why was 6 afraid of 7?", "7 8 9!", "AHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH"},
-	sound        = "test_scream",
-	onInteract	 = function() print("I can execute functions too!") end
+	sound        = "test_loop",
+	onInteract	 = function(ctx)
+		print("I can execute functions too!")
+		-- Fires once the dialogue finishes, spatially from this object.
+		ctx.PlaySound("i_see_u")
+
+	end,
 }
 
 return Sprites
