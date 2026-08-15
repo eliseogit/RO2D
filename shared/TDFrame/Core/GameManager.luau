@@ -41,6 +41,7 @@ local SectorEditPicking2D = require(TDFrame.Core.SectorEditPicking2D)
 local SectorEditDefaults = require(TDFrame.Core.SectorEditDefaults)
 local SectorPicking3D    = require(TDFrame.Core.SectorPicking3D)
 local SectorEditPanel    = require(TDFrame.Core.SectorEditPanel)
+local SectorTilePalette  = require(TDFrame.Core.SectorTilePalette)
 local SectorMinimap      = require(TDFrame.Core.SectorMinimap)
 local DialogueBox        = require(TDFrame.Core.DialogueBox)
 local InteractionHandler = require(TDFrame.Core.InteractionHandler)
@@ -332,6 +333,26 @@ function GameManager.Init()
 	-- Property panel for whatever editOverlay currently has selected (same
 	-- deferred-upvalue reasoning as editOverlay's own onCommit above).
 	local editPanel = SectorEditPanel.new(screenGui, function() commitDocumentEdit() end)
+	-- Tileset chooser for Surface Paint mode. Same "harmless to always
+	-- construct" reasoning as editOverlay: it stays hidden until the editor's
+	-- Y toggle opens it, and the editor itself only exists under IS_STUDIO.
+	-- Wired to the overlay in BOTH directions — the palette pushes the picked
+	-- tile down, and the overlay's eyedropper pushes a discovered tile back up
+	-- so the highlight follows what you just sampled.
+	local tilePalette = SectorTilePalette.new(screenGui)
+	tilePalette:SetPickCallback(function(setName, tileKey)
+		editOverlay:SetPaintTile(setName, tileKey)
+	end)
+	editOverlay:SetEyedropCallback(function(setName, tileKey)
+		tilePalette:SetSelection(setName, tileKey)
+	end)
+	-- Layer switch, same one-owner discipline: the overlay holds the brush's
+	-- layer, the palette only shows it. Both the button and the L keybind route
+	-- through this one function so they can't disagree about the cycle order.
+	local function cyclePaintLayer()
+		tilePalette:SetLayer(editOverlay:CyclePaintLayer())
+	end
+	tilePalette:SetLayerCallback(cyclePaintLayer)
 	-- Always-on-during-play HUD minimap (not Studio-gated — distinct from the
 	-- full-screen editor view). screenGui-parented so it survives
 	-- canvas.Visible=false in FP, same reasoning as editPanel above.
@@ -381,10 +402,16 @@ function GameManager.Init()
 
 	-- Live-editable copy of the lighting defaults (kept as a table so future
 	-- tuning UI — roadmap step 3 — can mutate it in place).
+	-- Every key is listed explicitly rather than cloned, so it is obvious what
+	-- the runtime actually reads. Forgetting one is silent: the field simply
+	-- resolves to nil and its consumer falls back to a built-in default, which
+	-- is exactly how `native` came to have no effect on its first outing.
 	local lightingCfg = {
-		enabled      = LightingConfig.enabled,
-		ambientLight = LightingConfig.ambientLight,
-		playerLight  = LightingConfig.playerLight,
+		enabled       = LightingConfig.enabled,
+		ambientLight  = LightingConfig.ambientLight,
+		playerLight   = LightingConfig.playerLight,
+		native        = LightingConfig.native,        -- FP Roblox Lighting values
+		sectorShading = LightingConfig.sectorShading,  -- shared 2-D/3-D floor shade ramp
 	}
 
 	-- 6. Native world state.
@@ -397,7 +424,7 @@ function GameManager.Init()
 	-- EditableMesh compiler with the wedge-blockout fallback: an API surprise
 	-- degrades to untextured geometry instead of a black screen.
 	local function buildWorld(map)
-		local ok, result = pcall(SectorMeshBuilder.Build, map)
+		local ok, result = pcall(SectorMeshBuilder.Build, map, lightingCfg)
 		local folder
 		if ok then
 			folder = result
@@ -443,12 +470,25 @@ function GameManager.Init()
 			Ambient = L.Ambient, FogColor = L.FogColor,
 			FogStart = L.FogStart, FogEnd = L.FogEnd,
 		}
-		L.Brightness     = 0.2
-		L.OutdoorAmbient = Color3.fromRGB(45, 45, 50)
-		L.Ambient        = Color3.fromRGB(25, 25, 30)
-		L.FogColor       = Color3.new(0, 0, 0)
-		L.FogStart       = 0
-		L.FogEnd         = 80
+		-- Every value comes from Config/LightingConfig.native, scaled by the
+		-- ambientLight master dimmer. These used to be hardcoded here, which is
+		-- why raising ambientLight or the sector shade ramp brightened the 2-D
+		-- view and left first person exactly as dark as before.
+		--
+		-- ambientLight scales BRIGHTNESS and the two ambient colours only — not
+		-- fog, whose distance is a spatial/art decision rather than an intensity
+		-- one, and would read as the world shrinking rather than dimming.
+		local nat = lightingCfg.native or {}
+		local amb = lightingCfg.ambientLight or 1
+		local function dim(c: Color3): Color3
+			return Color3.new(c.R * amb, c.G * amb, c.B * amb)
+		end
+		L.Brightness     = (nat.brightness or 2) * amb
+		L.OutdoorAmbient = dim(nat.outdoorAmbient or Color3.fromRGB(140, 140, 150))
+		L.Ambient        = dim(nat.ambient or Color3.fromRGB(120, 120, 128))
+		L.FogColor       = nat.fogColor or Color3.fromRGB(0, 0, 0)
+		L.FogStart       = nat.fogStart or 0
+		L.FogEnd         = nat.fogEnd or 400
 
 		local pl = lightingCfg.playerLight
 		flashlight = Instance.new("Part")
@@ -784,6 +824,13 @@ function GameManager.Init()
 		"    (click+drag any selected item to move all)",
 		"  C: copy selected   P: paste at cursor",
 		"  Delete: delete selected",
+		"  -- surface paint (both views) --",
+		"  Y: toggle paint (palette on right)",
+		"  L: layer — floor / ceiling / wall",
+		"     2-D: click/drag (floor + ceiling)",
+		"     FP:  hold click, aim at that surface",
+		"     walls are FP-only",
+		"     Shift: erase   Alt: eyedrop",
 	}, "\n")
 	editorKeyLegend.ZIndex                 = 70
 	editorKeyLegend.Visible                = false
@@ -990,6 +1037,51 @@ function GameManager.Init()
 		print(string.format("[TDFrame] editor: placed %s #%s at (%.1f, %.1f)", kind, tostring(newId), wx, wy))
 		fpSelection = { kind = kind, id = newId }
 		commitDocumentEdit()
+	end
+
+	-- ---- Surface Paint, first person ----
+	--
+	-- Whether the crosshair is currently over something the ACTIVE brush layer
+	-- can write to. Floor and ceiling map straight onto the hit kind; walls need
+	-- more, so paintTargetFp below resolves them.
+	local function fpHitPaintable(hit): boolean
+		if not hit then return false end
+		local layer = editOverlay:GetPaintLayer()
+		if layer == "wall" then return hit.kind == "wall" end
+		return hit.kind == layer
+	end
+
+	-- Which DOCUMENT sector a wall hit was painted from — i.e. which of a
+	-- two-sided linedef's two faces the camera is looking at. Both faces occupy
+	-- the identical (x, y), so the hit point alone cannot answer this; the side
+	-- of the line the CAMERA sits on can, exactly.
+	--
+	-- (dy, -dx) is the linedef's front normal by the SectorMap convention, so a
+	-- positive dot with (camera - hit) means the front sidedef's sector. A
+	-- one-sided line has no back sidedef and always answers with its front.
+	-- Compiled sector index maps back to a document id through SectorOrder(),
+	-- which IS the compile-time ordering (see SectorDocument:Compile).
+	local function wallPaintSectorFp(hit, camX, camY): number?
+		local L = currentMap.lines[hit.linedefIndex]
+		if not L then return nil end
+		local side = (camX - hit.x) * (L.y2 - L.y1) - (camY - hit.y) * (L.x2 - L.x1)
+		local sd = if side >= 0 then L.front else L.back
+		if not sd then return nil end
+		return currentDocument:SectorOrder()[currentMap.sidedefs[sd].sector]
+	end
+
+	-- One brush action against the current crosshair hit, for whichever layer is
+	-- armed. Shared by the click that starts a stroke and the per-frame advance
+	-- while it is held, so the two can never diverge on what "paintable" means.
+	local function paintStrokeAtFp(hit, camX, camY)
+		if editOverlay:GetPaintLayer() == "wall" then
+			local sectorId = wallPaintSectorFp(hit, camX, camY)
+			if sectorId then
+				editOverlay:PaintWallStrokeAt(hit.x, hit.y, hit.z, sectorId)
+			end
+		else
+			editOverlay:PaintStrokeAt(hit.x, hit.y)
+		end
 	end
 
 	local function splitSelectedEdgeFp()
@@ -1352,6 +1444,12 @@ function GameManager.Init()
 	if IS_STUDIO then
 		stateMachine:Register("editing", {
 			onEnter = function()
+				-- Bind the document BEFORE the view branch. The FP branch below
+				-- calls Hide(), never Show(), so this is the only thing that
+				-- gives the overlay a document when the editor is entered while
+				-- already in first person — and FP painting routes through the
+				-- overlay's paint methods, which need one.
+				editOverlay:SetDocument(currentDocument)
 				if viewMode == "fp" then
 					-- Editing always free-flies in FP — walk physics don't
 					-- make sense while placing/moving geometry.
@@ -1368,7 +1466,11 @@ function GameManager.Init()
 					-- (each keypress triggered TWO commitDocumentEdit calls)
 					-- and could poison the document with a bogus entity at a
 					-- garbage (possibly NaN, from a zero-sized hidden canvas)
-					-- position. Hide() is a safe no-op if it wasn't visible.
+					-- position. Hide() is a safe no-op if it wasn't visible, and
+					-- flushes any in-flight paint stroke. Paint mode and the
+					-- palette persist — FP painting is supported (see the Y
+					-- handler), so entering the editor in FP must not disarm a
+					-- brush the author left armed.
 					editOverlay:Hide()
 				else
 					-- editOverlay owns the whole top-down editing view now
@@ -1416,6 +1518,13 @@ function GameManager.Init()
 				editorBanner.Visible = false
 				editorKeyLegend.Visible = false
 				gridControl.Visible = false
+				-- Paint mode is per-editing-session, not a persistent
+				-- preference: leaving it armed would mean the next B press
+				-- silently reinterprets left-click as paint with no palette
+				-- visible to explain why nothing selects. Hide() itself flushes
+				-- any pending stroke commit.
+				editOverlay:SetPaintMode(false)
+				tilePalette:Close()
 				editOverlay:Hide()
 				editPanel:Update(nil)
 				editSelectionBox.Adornee = nil
@@ -1442,10 +1551,25 @@ function GameManager.Init()
 					editMarker.Transparency = 1
 					local drawKind, pointCount = editOverlay:GetDrawState()
 					local closeKey = if drawKind == "hole" then "H" elseif drawKind == "room" then "R" else "V"
-					editorBanner.Text = if drawKind
-						then string.format("  Drawing %s: %d point%s — %s to close, U to cancel",
+					if drawKind then
+						editorBanner.Text = string.format("  Drawing %s: %d point%s — %s to close, U to cancel",
 							drawKind, pointCount, if pointCount == 1 then "" else "s", closeKey)
-						else "  EDITING MODE — B to exit"
+					elseif editOverlay:GetPaintMode() then
+						-- Naming the active tile matters more here than in the
+						-- other modes: the brush preview is a plain coloured
+						-- square, so it can't itself show WHICH tile would land.
+						local setName, tileKey = editOverlay:GetPaintTile()
+						local layer = editOverlay:GetPaintLayer()
+						editorBanner.Text = if layer == "wall"
+							then "  SURFACE PAINT [wall]: first-person only (G) — L to switch layer, Y to exit"
+							elseif not tileKey
+							then "  SURFACE PAINT: no tile selected — pick one from the palette, Y to exit"
+							else string.format(
+								"  SURFACE PAINT [%s]: %s / %s — drag paint, Shift erase, Alt eyedrop, L layer, Y to exit",
+								layer, tostring(setName), tostring(tileKey))
+					else
+						editorBanner.Text = "  EDITING MODE — B to exit"
+					end
 					return
 				end
 				-- Phase 12: driven by the last FP click, not the 2-D overlay's
@@ -1491,7 +1615,43 @@ function GameManager.Init()
 				-- dir above component-for-component).
 				local hit = SectorPicking3D.Cast(currentMap, px, py, eyeZ * 16, dir.X, dir.Z, dir.Y, EDIT_PICK_MAX_DIST)
 				lastFpHit = hit  -- read by the MouseButton1 click handler below; updated every frame, nil included
+
+				-- FP drag painting: the crosshair IS the brush, so a stroke advances
+				-- by turning the camera rather than by moving a mouse. Painting per
+				-- frame here (document only) with the commit deferred to release
+				-- matches the 2-D stroke exactly, and matches the FP decal drag's own
+				-- precedent — the world geometry catches up on release rather than
+				-- rebuilding the whole map every frame of the drag.
+				if editOverlay:IsPaintStrokeActive() and fpHitPaintable(hit) then
+					paintStrokeAtFp(hit, px, py)
+				end
+
 				local kHint = if fpMouseUnlocked then "K to re-lock" else "K to unlock mouse"
+				-- Paint mode owns the banner while armed: WHICH TILE is loaded matters
+				-- more than what the crosshair is over, and the marker already shows
+				-- the latter. Only a hit MATCHING the armed layer is paintable, so the
+				-- banner names the layer and says what to aim at rather than letting a
+				-- click silently do nothing.
+				if editOverlay:GetPaintMode() then
+					local setName, tileKey = editOverlay:GetPaintTile()
+					local layer = editOverlay:GetPaintLayer()
+					local aim = if fpHitPaintable(hit)
+						then "aim to paint"
+						else "aim at a " .. string.upper(layer)
+					editorBanner.Text = if tileKey
+						then string.format(
+							"  SURFACE PAINT [%s]: %s / %s — %s, Shift erase, Alt eyedrop, L layer, Y to exit",
+							layer, tostring(setName), tostring(tileKey), aim)
+						else "  SURFACE PAINT: no tile selected — pick one from the palette, Y to exit"
+					editSelectionBox.Adornee = nil
+					if hit then
+						editMarker.Transparency = 0
+						editMarker.CFrame = CFrame.new(SectorWorldBuilder.ToWorld(hit.x, hit.y, hit.z))
+					else
+						editMarker.Transparency = 1
+					end
+					return
+				end
 				if hit then
 					editMarker.Transparency = 0
 					editMarker.CFrame = CFrame.new(SectorWorldBuilder.ToWorld(hit.x, hit.y, hit.z))
@@ -1533,6 +1693,34 @@ function GameManager.Init()
 			if gp then return end
 			if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
 			if stateMachine:GetCurrent() ~= "editing" or viewMode ~= "fp" then return end
+			-- Surface Paint claims the click before any selection happens, the
+			-- same precedence the 2-D overlay uses — painting and picking both
+			-- want a plain left click, so one has to yield while the other is
+			-- active. Only a hit matching the ARMED LAYER is paintable: the
+			-- crosshair landing on a ceiling while the floor brush is armed has
+			-- no floor cell under it, and guessing one from the hit's x,y would
+			-- paint a cell the author can't see.
+			if editOverlay:GetPaintMode() then
+				if not fpHitPaintable(lastFpHit) then return end
+				local cx, cy = look:GetPosition()
+				if UserInputService:IsKeyDown(Enum.KeyCode.LeftAlt)
+					or UserInputService:IsKeyDown(Enum.KeyCode.RightAlt) then
+					if editOverlay:GetPaintLayer() == "wall" then
+						local sectorId = wallPaintSectorFp(lastFpHit, cx, cy)
+						if sectorId then
+							editOverlay:EyedropWallAt(lastFpHit.x, lastFpHit.y, lastFpHit.z, sectorId)
+						end
+					else
+						editOverlay:EyedropAt(lastFpHit.x, lastFpHit.y)
+					end
+					return
+				end
+				local erase = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
+					or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
+				editOverlay:BeginPaintStroke(erase)
+				paintStrokeAtFp(lastFpHit, cx, cy)
+				return
+			end
 			if not lastFpHit or lastFpHit.kind == "object" or lastFpHit.kind == "emitter"
 				or lastFpHit.kind == "interactable" or lastFpHit.kind == "exit" or lastFpHit.kind == "decal"
 				or lastFpHit.kind == "sound" then
@@ -1584,6 +1772,13 @@ function GameManager.Init()
 			if gp then return end
 			if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
 			if stateMachine:GetCurrent() ~= "editing" or viewMode ~= "fp" then return end
+			-- One commit for the whole crosshair stroke, released here. Checked
+			-- before the decal drag because paint mode suppressed the click that
+			-- would have armed one, so the two can never both be live.
+			if editOverlay:IsPaintStrokeActive() then
+				editOverlay:EndPaintStroke()
+				return
+			end
 			if not fpDraggingDecal then return end
 			local drag = fpDraggingDecal
 			fpDraggingDecal = nil
@@ -1698,6 +1893,12 @@ function GameManager.Init()
 					-- or every 2-D-scoped keybind double-fires against the
 					-- FP-mirror handlers below.
 					if cur == "editing" then
+						-- Paint MODE and the palette survive the view switch —
+						-- painting works in FP too, so dropping them here would
+						-- make G silently disarm the brush. Hide() still flushes
+						-- any in-flight stroke, so a drag interrupted by G
+						-- commits what it already painted rather than leaving
+						-- those cells uncompiled.
 						editOverlay:Hide()
 					end
 				else
@@ -1816,6 +2017,40 @@ function GameManager.Init()
 		-- binding had). See the ContextActionService bindings near the end
 		-- of this function, which claim 1-5 at a higher priority than the
 		-- default binding and dispatch to createAtFpHit/editOverlay directly.
+		elseif input.KeyCode == Enum.KeyCode.Y and IS_STUDIO then
+			-- Surface Paint toggle. Y was free of every existing binding
+			-- (E/I/L/O/Y/Z are the only unclaimed letters) and, unlike O/I, has
+			-- no Roblox default-camera binding to fight for it.
+			--
+			-- Works in BOTH views: the 2-D overlay paints the cell under the
+			-- mouse, FP paints the cell under the crosshair (lastFpHit). The
+			-- palette is screenGui-parented, so it survives canvas.Visible =
+			-- false and is usable either way.
+			if cur == "editing" then
+				local on = not editOverlay:GetPaintMode()
+				editOverlay:SetPaintMode(on)
+				if on then
+					tilePalette:Open()
+					-- Adopt whatever the palette already had selected, so the
+					-- first click paints instead of silently doing nothing.
+					local setName, tileKey = tilePalette:GetSelection()
+					editOverlay:SetPaintTile(setName, tileKey)
+					-- Push the LAYER the other way: the overlay is the owner, so
+					-- reopening the palette must show whatever layer the brush is
+					-- actually on, not reset the button to its constructed label.
+					tilePalette:SetLayer(editOverlay:GetPaintLayer())
+				else
+					tilePalette:Close()
+				end
+			end
+		elseif input.KeyCode == Enum.KeyCode.L and IS_STUDIO then
+			-- Surface Paint layer cycle: floor -> ceiling -> wall. Gated on
+			-- paint mode being armed rather than just on "editing" — L is
+			-- otherwise a free letter, but a key that silently changes hidden
+			-- state while the palette isn't even open is a trap.
+			if cur == "editing" and editOverlay:GetPaintMode() then
+				cyclePaintLayer()
+			end
 		elseif input.KeyCode == Enum.KeyCode.J and IS_STUDIO then
 			if cur == "editing" and viewMode == "fp" then
 				splitSelectedEdgeFp()

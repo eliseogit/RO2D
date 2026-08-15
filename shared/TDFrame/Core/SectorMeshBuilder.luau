@@ -27,6 +27,7 @@
 -- map is a few hundred triangles against the 60k-vertex/20k-triangle caps).
 local SectorGeometry     = require(script.Parent.SectorGeometry)
 local SectorWorldBuilder = require(script.Parent.SectorWorldBuilder)
+local Tileset            = require(script.Parent.Tileset)
 
 local SectorMeshBuilder = {}
 
@@ -41,6 +42,31 @@ local TILE_PX  = 16                           -- texture repeat period in map px
 -- lifetime fixed, true rendered everything inside-out and false fixed it.)
 local flipWinding = false
 SectorMeshBuilder.FLIP_WINDING = flipWinding  -- exported so tests assert the same convention
+
+-- Which quarter turn from a wall face's inward normal counts as "the viewer's
+-- right" — +1 means the map-space axis (n.y, -n.x), -1 its opposite. It decides
+-- which way round painted WALL tiles read; see addWallTileQuad's flipU note.
+--
+-- +1 is derived, not measured: with map x east / y south mapped to world X / Z
+-- and Y up, a viewer facing -n has (n.y, -n.x) on their right. The derivation
+-- rests on the same handedness question flipWinding and DecalQuad's corner order
+-- both had to settle empirically in Studio, so it is isolated here as ONE
+-- constant. If every wall tile renders mirrored, negate this; if only SOME do,
+-- the bug is elsewhere, because this makes the handedness uniform by
+-- construction.
+local WALL_U_SIGN = 1
+SectorMeshBuilder.WALL_U_SIGN = WALL_U_SIGN  -- exported so tests assert the same convention
+
+-- Roblox caps LIVE EditableMesh instances per client (8 at the time this was
+-- written — see addDecalQuad's header), and a map holds one per group for the
+-- world's lifetime. Warned at 8 rather than 7 because the cap is a documented
+-- platform number this codebase has never actually asserted in Studio; the
+-- warning is the prompt to check, not a hard promise about the limit.
+local EDITABLE_BUDGET = 8
+-- Well under the 20k-triangle mesh cap, so there is room to react. Measured
+-- reference: the shipped maps build 40-408 triangles unpainted.
+local TRI_WARN = 15000
+SectorMeshBuilder.EDITABLE_BUDGET = EDITABLE_BUDGET  -- exported for tests
 
 -- ============================================================
 -- BuildPlan: pure geometry assembly
@@ -145,6 +171,128 @@ end
 -- are a plain 0..1 stamp across the quad (decals don't tile).
 local DECAL_EPS = 0.05  -- studs, along the surface normal
 
+-- Painted cells sit just off the surface they cover, for the same z-fighting
+-- reason decals do — the base floorTex/ceilTex/wallTex still renders underneath
+-- and is simply hidden. Deliberately SMALLER than DECAL_EPS so a decal stamped
+-- on a painted surface still wins the depth test against the tile, preserving
+-- the layering the design calls for (base texture -> tiles -> decals).
+local TILE_EPS = 0.02  -- studs
+
+-- Atlas coordinate for a (fu, fv) fraction of one cell, as the BILINEAR blend
+-- of the tile's four UV corners.
+--
+-- `uv` is Tileset.UVRect's 4 corners in cell order — 1 = top-left, 2 = top-
+-- right, 3 = bottom-right, 4 = bottom-left — already permuted for the cell's
+-- rotation/flip. Going through the corner list rather than lerping a rect is
+-- what makes rotation and flipping free here: the permutation already encodes
+-- them, so nothing downstream has an orientation branch at all. Shared by the
+-- flat and wall emitters so the two can never drift apart on orientation.
+local function uvBlend(uv, fu, fv)
+	local topU = uv[1][1] + (uv[2][1] - uv[1][1]) * fu
+	local topV = uv[1][2] + (uv[2][2] - uv[1][2]) * fu
+	local botU = uv[4][1] + (uv[3][1] - uv[4][1]) * fu
+	local botV = uv[4][2] + (uv[3][2] - uv[4][2]) * fu
+	return topU + (botU - topU) * fv, topV + (botV - topV) * fv
+end
+
+-- Flat cell triangles (map px, from SectorGeometry.ClipCellToSector) mapped
+-- into one atlas tile's UV rectangle at height z.
+--
+-- `up` selects floor (normal +Y, nudged UP off the floor) or ceiling (normal
+-- -Y, nudged DOWN off the ceiling) — the only difference between the two
+-- layers, which is exactly why they share one emitter.
+--
+-- Because ClipCellToSector guarantees every triangle lies inside the cell, both
+-- fractions stay within 0..1 and the sampled UV can never leave this tile's
+-- rectangle — no wrapping, no bleeding into a neighbouring atlas entry.
+local function addTileTris(g, tris, x0, y0, x1, y1, z, uv, up)
+	local invW = 1 / (x1 - x0)
+	local invH = 1 / (y1 - y0)
+	local function uvAt(px, py)
+		return uvBlend(uv, (px - x0) * invW, (py - y0) * invH)
+	end
+	local ny = if up then 1 else -1
+	local wz = Y_OFFSET + z * SCALE + ny * TILE_EPS
+	for _, t in ipairs(tris) do
+		local u1, v1 = uvAt(t[1], t[2])
+		local u2, v2 = uvAt(t[3], t[4])
+		local u3, v3 = uvAt(t[5], t[6])
+		addTri(g,
+			vertId(g, t[1] * SCALE, wz, t[2] * SCALE),
+			vertId(g, t[3] * SCALE, wz, t[4] * SCALE),
+			vertId(g, t[5] * SCALE, wz, t[6] * SCALE),
+			u1, v1, u2, v2, u3, v3,
+			0, ny, 0)
+	end
+end
+
+-- One painted WALL cell, already clipped to its quad by
+-- SectorGeometry.ClipCellToWallQuad, as two triangles.
+--
+-- Coordinates arrive in the wall's own frame: `u` is arc length from
+-- (x1, y1) along the unit direction (ux, uy), `z` is world height. `cellU0` and
+-- `cellZ1` are the UNCLIPPED cell's origin corner (its start along the wall and
+-- its TOP), so a cell cut short by a step or a wall end still samples the
+-- correct FRACTION of its tile rather than stretching the whole tile into
+-- whatever survived.
+--
+-- v runs downward from the cell's top to match the flat emitter's convention
+-- (v = 0 at the top of the source image, per DecalQuad's Studio-confirmed
+-- orientation).
+--
+-- `flipU` mirrors the tile horizontally. It exists because a cell's POSITION
+-- along the wall is fixed by cu, which counts from the document loop's own edge
+-- direction — while whether that direction reads left-to-right depends on which
+-- way the sector is wound. The compiler normalizes winding; a hand-authored
+-- document is not obliged to. Without this, tiles would come out mirrored on
+-- exactly those walls whose authored loop runs against the convention, which is
+-- the worst kind of bug: correct on every map you test and wrong on one you
+-- don't. WALL_U_SIGN below is what decides it; if EVERY wall tile turns out
+-- mirrored in Studio, that constant is the single switch — same role
+-- flipWinding plays for face orientation, and for the same reason (the
+-- underlying question is Roblox-empirical, so it is made consistent first and
+-- calibrated once).
+local function addWallTileQuad(g, x1, y1, ux, uy, u0, u1, z0, z1,
+	cellU0, cellW, cellZ1, cellH, nx, nz, uv, flipU)
+	local invW, invH = 1 / cellW, 1 / cellH
+	local function corner(u, z)
+		local fu = (u - cellU0) * invW
+		if flipU then fu = 1 - fu end
+		local wu, wv = uvBlend(uv, fu, (cellZ1 - z) * invH)
+		return vertId(g,
+			(x1 + ux * u) * SCALE + nx * TILE_EPS,
+			Y_OFFSET + z * SCALE,
+			(y1 + uy * u) * SCALE + nz * TILE_EPS), wu, wv
+	end
+	local iA, uA, vA = corner(u0, z1)  -- top-left
+	local iB, uB, vB = corner(u1, z1)  -- top-right
+	local iC, uC, vC = corner(u1, z0)  -- bottom-right
+	local iD, uD, vD = corner(u0, z0)  -- bottom-left
+	addTri(g, iA, iB, iC, uA, vA, uB, vB, uC, vC, nx, 0, nz)
+	addTri(g, iA, iC, iD, uA, vA, uC, vC, uD, vD, nx, 0, nz)
+end
+
+-- Identity of ONE wall quad, for matching a painted cell's document edge back
+-- to the compiled geometry it belongs on.
+--
+-- Endpoints are canonicalized into a fixed order because the welder is free to
+-- emit a shared boundary in either direction — the document's loop runs one way
+-- around sector A and the other way around sector B, and only one of those
+-- becomes the linedef. Ordering by (x, y) makes both resolve to the same key,
+-- so a cell painted from either room finds its quad.
+--
+-- Exact integer comparison, no tolerance: every vertex coordinate is a whole
+-- world pixel by construction (SectorDocument.roundPx) and the welder carries
+-- them through unchanged.
+local function wallQuadKey(ax, ay, bx, by, part)
+	if bx < ax or (bx == ax and by < ay) then
+		ax, ay, bx, by = bx, by, ax, ay
+	end
+	return string.format("%d,%d,%d,%d,%s",
+		math.floor(ax + 0.5), math.floor(ay + 0.5),
+		math.floor(bx + 0.5), math.floor(by + 0.5), part)
+end
+
 local function addDecalQuad(g, corners, normal)
 	local nx, ny, nz = normal[1], normal[2], normal[3]
 	local ids = table.create(4)
@@ -158,8 +306,13 @@ local function addDecalQuad(g, corners, normal)
 	addTri(g, ids[1], ids[3], ids[4], 0, 0, 1, 1, 0, 1, nx, ny, nz)
 end
 
-function SectorMeshBuilder.BuildPlan(map)
+-- `cfg` is an optional LightingConfig; it drives the per-sector floor shade via
+-- the shared SectorGeometry.FloorShade so this renderer and the 2-D raster agree.
+-- Omitted (tests, any caller that doesn't care) falls back to the sector's own
+-- `light`, which is exactly what this did before shading was configurable.
+function SectorMeshBuilder.BuildPlan(map, cfg)
 	local geo = SectorGeometry.Build(map)
+	local shadeFor = SectorGeometry.FloorShade(map, cfg, true)
 	local plan = { groups = {}, _byTex = {} }
 
 	-- Flats: planar UVs straight from map coordinates — adjacent triangles
@@ -167,7 +320,7 @@ function SectorMeshBuilder.BuildPlan(map)
 	for si, sec in pairs(geo.sectors) do
 		local floorTex = map.sectors[si].floorTex
 		local ceilTex  = map.sectors[si].ceilTex
-		local light    = map.sectors[si].light or 1
+		local light    = shadeFor(si)
 		for _, t in ipairs(sec.tris) do
 			local gF = groupFor(plan, floorTex, light)
 			addTri(gF,
@@ -187,6 +340,125 @@ function SectorMeshBuilder.BuildPlan(map)
 				t[3] / TILE_PX, t[4] / TILE_PX,
 				t[5] / TILE_PX, t[6] / TILE_PX,
 				0, -1, 0)
+		end
+	end
+
+	-- Painted surface tiles: each cell clipped to the surface it sits on, then
+	-- mapped into ONE atlas rectangle. See addTileTris' header for the UV story
+	-- and SectorGeometry.ClipCellToSector for why subdivision is what makes an
+	-- atlas safe here at all.
+	--
+	-- Every cell of one atlas at one light level lands in a SINGLE group, since
+	-- groupFor keys on (texture, light) and the atlas is one texture — so
+	-- painting a whole map costs one extra MeshPart per light level, not one
+	-- per tile, and floors/ceilings/walls of the same atlas at the same light
+	-- share that one group rather than each claiming their own. That is the
+	-- property that keeps this inside the live-editable budget (see the cap note
+	-- in addDecalQuad's header).
+	local tiles = map.data.surfaceTiles
+	-- Marks a group as needing real alpha at Build() time, and records which
+	-- tileset's SurfaceAppearance template to clone. Tile art routinely covers
+	-- only part of its cell (cliff edges, corners, side blocks) and relies on a
+	-- transparent margin; a bare MeshPart texture renders those texels as opaque
+	-- BLACK. Only tile groups are marked — walls and flats are opaque, and
+	-- giving them an alpha surface would change their shading for no reason.
+	-- Groups are keyed by (texture, light) and an atlas is one texture, so every
+	-- cell in a group shares one tileset.
+	local function tileGroup(setName, image, light)
+		local g = groupFor(plan, image, light)
+		g.alpha = true
+		g.tilesetKey = g.tilesetKey or setName
+		return g
+	end
+
+	-- Floors and ceilings differ only in which z the cell is stamped at and
+	-- which way it faces, so one pass covers both.
+	for _, layer in ipairs({ "floor", "ceiling" }) do
+		for _, cell in ipairs(tiles and tiles[layer] or {}) do
+			local set = Tileset.Get(cell.set)
+			local sec = cell.sectorIndex and map.sectors[cell.sectorIndex]
+			-- A cell whose tileset was removed from the config, or whose sector
+			-- no longer exists, is skipped rather than crashing the build — the
+			-- same "report, don't destroy" stance the document takes.
+			if set and sec then
+				local uv = Tileset.UVRect(set, cell.tile, cell.rot, cell.flipX, cell.flipY)
+				if uv then
+					local x0, y0, x1, y1 = Tileset.CellBounds(set, cell.cx, cell.cy)
+					local clipped = SectorGeometry.ClipCellToSector(map, cell.sectorIndex, x0, y0, x1, y1)
+					if #clipped > 0 then
+						local up = layer == "floor"
+						local g = tileGroup(cell.set, set.image, shadeFor(cell.sectorIndex))
+						addTileTris(g, clipped, x0, y0, x1, y1,
+							if up then sec.floorZ else sec.ceilZ, uv, up)
+					end
+				end
+			end
+		end
+	end
+
+	-- Painted wall tiles. A cell names its linedef indirectly — by the DOCUMENT
+	-- edge's world endpoints, resolved at Compile time (see resolveWallTiles) —
+	-- because the document's loop positions do not survive the welder, which
+	-- renumbers and may reverse every shared edge. Endpoint matching is exact
+	-- rather than approximate: every vertex coordinate is a whole world pixel
+	-- (SectorDocument.roundPx) and the welder preserves them verbatim, so an
+	-- integer key on the unordered endpoint pair identifies the linedef with no
+	-- tolerance to tune.
+	--
+	-- `part` is what disambiguates the two quads a single stepped portal
+	-- contributes; without it a floor step and a ceiling step on the same
+	-- linedef would collide on one address.
+	if tiles and tiles.wall then
+		local byEdge = {}
+		for _, w in ipairs(geo.walls) do
+			byEdge[wallQuadKey(w.x1, w.y1, w.x2, w.y2, w.part)] = w
+		end
+		for _, cell in ipairs(tiles.wall) do
+			local set = Tileset.Get(cell.set)
+			local w = byEdge[wallQuadKey(cell.x1, cell.y1, cell.x2, cell.y2, cell.part)]
+			if set and w then
+				local uv = Tileset.UVRect(set, cell.tile, cell.rot, cell.flipX, cell.flipY)
+				local dx, dy = cell.x2 - cell.x1, cell.y2 - cell.y1
+				local len = math.sqrt(dx * dx + dy * dy)
+				if uv and len > 1e-6 then
+					local cw, ch = Tileset.CellSize(set)
+					local cellU0, cellU1 = cell.cu * cw, (cell.cu + 1) * cw
+					local cellZ0 = cell.floorZ + cell.cv * ch
+					local cellZ1 = cellZ0 + ch
+					local u0, u1, z0, z1 = SectorGeometry.ClipCellToWallQuad(
+						0, len, w.z0, w.z1, cellU0, cellU1, cellZ0, cellZ1)
+					if u0 then
+						-- The face this cell was painted on. A two-sided quad
+						-- renders BOTH faces; the cell belongs to exactly one of
+						-- them — whichever looks into the sector it was painted
+						-- from. (dy, -dx)/len is the linedef's FRONT normal by
+						-- the SectorMap convention, so the back face is its
+						-- negation and the light comes from that side's own
+						-- sector, matching the base wall quad underneath.
+						local L = map.lines[w.linedefIndex]
+						local ldx, ldy = L.x2 - L.x1, L.y2 - L.y1
+						local llen = math.sqrt(ldx * ldx + ldy * ldy)
+						local front = map.sidedefs[L.front].sector == cell.sectorIndex
+						local nx, nz = ldy / llen, -ldx / llen
+						local light = w.light
+						if not front then
+							nx, nz = -nx, -nz
+							light = w.light2 or w.light
+						end
+						-- Canonical left-to-right axis for this face: a quarter
+						-- turn from its inward normal, always the same way round.
+						-- Derived from the NORMAL rather than from the linedef so
+						-- it depends on neither the welder's chosen edge direction
+						-- nor the author's winding — see addWallTileQuad's flipU
+						-- note for what happens when the document runs against it.
+						local ux, uy = dx / len, dy / len
+						local flipU = (ux * nz - uy * nx) * WALL_U_SIGN < 0
+						addWallTileQuad(tileGroup(cell.set, set.image, light),
+							cell.x1, cell.y1, ux, uy,
+							u0, u1, z0, z1, cellU0, cw, cellZ1, ch, nx, nz, uv, flipU)
+					end
+				end
+			end
 		end
 	end
 
@@ -219,9 +491,38 @@ function SectorMeshBuilder.BuildPlan(map)
 
 	-- Drop the build-only lookup tables before handing the plan out.
 	plan._byTex = nil
+	local live, tris = 0, 0
 	for _, g in ipairs(plan.groups) do
 		g._vkey = nil
+		if #g.tris > 0 then
+			live += 1
+			tris += #g.tris
+		end
 	end
+
+	-- Budget guards. Both are WARNINGS, not errors: exceeding either degrades
+	-- rendering rather than corrupting the map, and failing a build outright
+	-- would be a worse outcome mid-edit than a loud console line.
+	--
+	-- The editable count is the binding constraint on surface painting (see
+	-- addDecalQuad's header for the cap): each (atlas, light level) pair costs
+	-- one more group, so a map with several light levels painted from several
+	-- tilesets is where this bites. Measured on the shipped maps, painting from
+	-- one atlas takes SectorGauntlet from 4 groups to 6.
+	if live > EDITABLE_BUDGET then
+		warn(string.format(
+			"[TDFrame] %s: %d mesh groups exceeds the ~%d live-EditableMesh budget — "
+				.. "reduce distinct (texture, light) combinations, or paint from fewer tilesets",
+			map.name, live, EDITABLE_BUDGET))
+	end
+	if tris > TRI_WARN then
+		warn(string.format(
+			"[TDFrame] %s: %d triangles is approaching the per-mesh cap — "
+				.. "consider chunking painted areas",
+			map.name, tris))
+	end
+	plan.liveGroups = live
+	plan.triangleCount = tris
 	return plan
 end
 
@@ -240,9 +541,9 @@ end
 -- the folder's Destroying hook — map cycling then can't leak them against the
 -- strict client editable-memory budget (a map holds one per texture group).
 
-function SectorMeshBuilder.Build(map)
+function SectorMeshBuilder.Build(map, cfg)
 	local AssetService = game:GetService("AssetService")
-	local plan = SectorMeshBuilder.BuildPlan(map)
+	local plan = SectorMeshBuilder.BuildPlan(map, cfg)
 
 	local folder = Instance.new("Folder")
 	folder.Name = "SectorMesh_" .. map.name
@@ -333,6 +634,36 @@ function SectorMeshBuilder.Build(map)
 		if g.tex then
 			part.TextureContent = Content.fromUri(g.tex)
 			part.Color = Color3.new(l, l, l)
+			-- Tile atlases need the texture's ALPHA channel to actually cut out,
+			-- which a bare MeshPart texture does not do — a transparent texel
+			-- renders as opaque black, so every cliff edge/corner/side block came
+			-- out with a black margin. SurfaceAppearance with
+			-- AlphaMode.Transparency is the mechanism that honours it.
+			--
+			-- It has to be CLONED from a pre-authored template, not built here:
+			-- SurfaceAppearance.ColorMap/ColorMapContent are Plugin-security, so
+			-- a runtime script cannot write them ("lacking capability Plugin").
+			-- Cloning carries the already-set property across without ever
+			-- assigning it. The templates live in TDFrame/TileSurfaces, one per
+			-- tileset key, checked into the repo as Rojo JSON models so no manual
+			-- Studio step is involved (see that folder's README note).
+			if g.alpha and g.tilesetKey then
+				-- NOT named `folder` — that is the mesh Folder this function is
+				-- building into, declared above and still live here.
+				local surfaces = script.Parent.Parent:FindFirstChild("TileSurfaces")
+				local template = surfaces and surfaces:FindFirstChild(g.tilesetKey)
+				if template then
+					local sa = template:Clone()
+					sa.Parent = part
+				else
+					warn(string.format(
+						"[TDFrame] %s: no TileSurfaces template named %q — transparent tile "
+							.. "margins will render opaque. Add "
+							.. "shared/TDFrame/TileSurfaces/%s.model.json pointing at that "
+							.. "tileset's image.",
+						map.name, tostring(g.tilesetKey), tostring(g.tilesetKey)))
+				end
+			end
 		else
 			part.Color = Color3.fromRGB(150 * l, 150 * l, 150 * l)
 		end

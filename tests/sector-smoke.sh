@@ -21,6 +21,18 @@ trap 'rm -f "$OUT"' EXIT
 	echo 'local SectorMapBuilder = (function()'
 	grep -v '^--!' "$TD/Core/SectorMapBuilder.luau"
 	echo 'end)()'
+	# Surface-painting atlas math. Inlined BEFORE SectorDocument, which requires
+	# it: a stripped require resolves to the harness local of the same name, and
+	# a local declared LATER would not be in scope inside this function body.
+	# Its own Config/Tilesets require is stripped like every other module's —
+	# nothing here calls Tileset.Get (the one function that needs it), because
+	# the assertions run against FIXTURE tilesets declared in
+	# sector-asserts.luau rather than the shipped config: a test bound to live
+	# config goes stale every time an artist adds a tile, which is the same trap
+	# the shipped-map magic numbers fell into.
+	echo 'local Tileset = (function()'
+	grep -v "require(script" "$TD/Core/Tileset.luau"
+	echo 'end)()'
 	echo 'local SectorDocument = (function()'
 	grep -v "require(script" "$TD/Core/SectorDocument.luau"
 	echo 'end)()'

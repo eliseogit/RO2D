@@ -37,6 +37,7 @@ local UserInputService = game:GetService("UserInputService")
 
 local SectorEditPicking2D = require(script.Parent.SectorEditPicking2D)
 local SectorEditDefaults = require(script.Parent.SectorEditDefaults)
+local Tileset = require(script.Parent.Tileset)
 
 local SectorEditOverlay = {}
 SectorEditOverlay.__index = SectorEditOverlay
@@ -56,6 +57,13 @@ local COL_EDGE       = Color3.fromRGB(235, 235, 235)
 local COL_EDGE_SEL   = Color3.fromRGB(255, 210, 90)
 local COL_PLAYER     = Color3.fromRGB(90, 160, 255)
 local COL_SEL        = Color3.fromRGB(255, 210, 90)  -- shared selection highlight for entity icons
+-- Stand-in for the sector floor beneath a painted cell. This overlay renders no
+-- floors at all (it is a schematic view over a black background), so a tile
+-- with a transparent margin would otherwise read as a hole; in game that margin
+-- shows the sector's floorTex. Mid-gray rather than a sampled colour on
+-- purpose: it must read as "floor is here" without competing with the tile art
+-- or implying a specific texture.
+local COL_TILE_BASE  = Color3.fromRGB(88, 88, 94)
 
 -- Per-kind SectorDocument setter used to commit a drag-release move — all
 -- take (id, { x = , y = }), so onInputEnded's entity-drag branch can call
@@ -280,11 +288,361 @@ function SectorEditOverlay.new(canvas, topDown, onCommit)
 		_drawInherit = nil,  -- sector record captured at draw-start, for default inheritance (sector mode only)
 		_drawPointLabels = {},  -- point index -> Frame
 		_drawEdgeLabels = {},   -- segment index (or "rubber") -> Frame
+		-- Surface Paint mode. While _paintMode is set, MouseButton1 paints a
+		-- floor cell instead of running the selection hierarchy — the same
+		-- "a mode reinterprets the click" shape _drawKind already uses, and for
+		-- the same reason: painting and picking both want a plain left click,
+		-- so one of them has to yield while the other is active.
+		_paintMode = false,
+		_paintSet = nil,    -- Config/Tilesets.luau KEY
+		_paintTile = nil,   -- key into that tileset's `tiles`
+		-- Which surface the brush writes to: "floor" | "ceiling" | "wall". One
+		-- brush with a layer switch rather than three modes, because everything
+		-- else about painting — the tile, the stroke, the commit batching, the
+		-- eyedropper — is identical across layers, and three parallel modes
+		-- would triple the state that has to stay consistent.
+		--
+		-- Ceilings paint in BOTH views: a ceiling covers exactly the same map
+		-- polygon as its sector's floor, so a 2-D click resolves a cell on it
+		-- identically — the overlay just swaps which layer it draws (_drawTiles)
+		-- so you can see what you are painting.
+		--
+		-- Walls are FIRST-PERSON ONLY. A wall has no map-plane area at all — it
+		-- is a line in plan view, and two walls can occupy the same (x, y) at
+		-- different heights — so there is no cell for a 2-D click to land on.
+		-- 2-D clicks on that layer are no-ops with the hover hidden, and the
+		-- banner says why rather than leaving it to look broken.
+		_paintLayer = "floor",
+		-- rot/flip are carried through to PaintFloorTile and serialize
+		-- correctly, but nothing RENDERS them until the first-person atlas-UV
+		-- stage lands. No palette control is exposed for them yet on purpose:
+		-- a button whose effect is invisible reads as a bug, not a feature.
+		_paintRot = 0, _paintFlipX = false, _paintFlipY = false,
+		-- Live brush stroke: nil, or { erase = bool, changed = bool }. A stroke
+		-- mutates the document cell-by-cell as the mouse moves but fires
+		-- onCommit exactly ONCE on release — commitDocumentEdit recompiles the
+		-- map, rebuilds both views and re-rasterizes the whole top-down image,
+		-- so committing per cell would rebuild the world dozens of times for a
+		-- single drag. This mirrors the release-time-commit discipline vertex
+		-- and group drags already use, with one difference worth knowing: those
+		-- keep a ghost preview and touch the document only at the end, while a
+		-- paint stroke writes as it goes (cells are independent, so a partial
+		-- stroke is always a valid document — there is no transiently-invalid
+		-- state to protect against).
+		_paintStroke = nil,
+		_paintHover = nil,   -- Frame: brush preview, created lazily
+		_onEyedrop = nil,    -- fn(setName, tileKey) — lets the palette follow Alt+click
+		-- Painted-cell visuals: pooled ImageLabels keyed "sectorId:cx:cy", at
+		-- ZIndex 62 — above the grid (61), below edges (66) and vertices (67),
+		-- so geometry handles always stay grabbable over the art.
+		--
+		-- Unlike edges/vertices/grid (rebuilt every frame in _redraw), these are
+		-- DIRTY-FLAGGED: a map can hold thousands of painted cells, and
+		-- repositioning that many Frames at 60 Hz for a stationary camera is
+		-- pure waste. _tileGen bumps on every paint/erase; _tileDrawKey records
+		-- the camera+generation the current labels were built for, and the whole
+		-- pass is skipped while it still matches.
+		_tileLabels = {},
+		_tileGen = 0,
+		_tileDrawKey = nil,
 		_conns = {},
 	}, SectorEditOverlay)
 
 	self:_connectInput()
 	return self
+end
+
+-- The single place this overlay hands a finished edit to GameManager's
+-- commitDocumentEdit. Every mutation path funnels through here so the painted-
+-- cell layer's dirty flag can be bumped in ONE place rather than at each of the
+-- eleven call sites: a vertex drag or a sector deletion changes which cells are
+-- orphaned, so the tile visuals must be recomputed after any commit, not just
+-- after painting. Safe to call when no callback was supplied.
+function SectorEditOverlay:_commitDoc()
+	self._tileGen += 1
+	if self._onCommit then
+		self._onCommit()
+	end
+end
+
+-- ============================================================
+-- Surface Paint mode
+-- ============================================================
+
+-- Entering paint mode clears the selection: painting and selecting both claim
+-- MouseButton1, and leaving a live selection behind would let Delete or the
+-- property panel act on something the creator can no longer see highlighted.
+function SectorEditOverlay:SetPaintMode(on: boolean)
+	self._paintMode = on and true or false
+	self._paintStroke = nil
+	if self._paintMode then
+		self._selection = {}
+		self:_cancelDraw()
+	elseif self._paintHover then
+		self._paintHover.Visible = false
+	end
+end
+
+function SectorEditOverlay:GetPaintMode(): boolean
+	return self._paintMode
+end
+
+-- Called by the palette when a tile is picked. rot/flip are accepted now so the
+-- document/serialization path is exercised end-to-end from the start, even
+-- though nothing renders them until the FP atlas stage.
+function SectorEditOverlay:SetPaintTile(setName: string?, tileKey: string?, rot: number?, flipX: boolean?, flipY: boolean?)
+	self._paintSet, self._paintTile = setName, tileKey
+	self._paintRot = rot or 0
+	self._paintFlipX, self._paintFlipY = flipX or false, flipY or false
+end
+
+function SectorEditOverlay:GetPaintTile(): (string?, string?)
+	return self._paintSet, self._paintTile
+end
+
+-- layer: "floor" | "ceiling" | "wall". Bumps the painted-cell generation
+-- because the 2-D overlay draws whichever FLAT layer is active — switching to
+-- ceilings has to swap the visible art, not leave the floor's showing.
+local PAINT_LAYERS = { floor = true, ceiling = true, wall = true }
+
+function SectorEditOverlay:SetPaintLayer(layer: string)
+	if not PAINT_LAYERS[layer] or layer == self._paintLayer then return end
+	self._paintLayer = layer
+	self._paintStroke = nil
+	self._tileGen += 1
+end
+
+function SectorEditOverlay:GetPaintLayer(): string
+	return self._paintLayer
+end
+
+-- Cycles floor -> ceiling -> wall -> floor. The keybind's whole implementation,
+-- kept here so the order is defined once rather than in the key handler.
+function SectorEditOverlay:CyclePaintLayer(): string
+	local order = { floor = "ceiling", ceiling = "wall", wall = "floor" }
+	self:SetPaintLayer(order[self._paintLayer] or "floor")
+	return self._paintLayer
+end
+
+-- fn(setName, tileKey) — fired when Alt+click eyedrops a cell, so the palette
+-- can move its highlight to match.
+function SectorEditOverlay:SetEyedropCallback(fn)
+	self._onEyedrop = fn
+end
+
+-- Resolves a world point to (sectorId, cx, cy) for the ACTIVE tileset, or nil
+-- when the point isn't over any sector.
+--
+-- Ownership is decided by the cell's CENTER, not by the clicked point: a click
+-- near a sector's edge would otherwise assign the cell to whichever sector the
+-- cursor happened to be a pixel inside, and the same cell could flip owners
+-- between two strokes. The center is stable for the whole cell, so a cell has
+-- exactly one owner no matter where inside it you click.
+function SectorEditOverlay:_cellAt(wx: number, wy: number)
+	-- Guarded rather than assumed: this runs from the FP per-frame stroke as
+	-- well as from 2-D clicks, and a throw here would take down the whole
+	-- "editing" onUpdate every frame, not just the paint.
+	if not self._doc then return nil end
+	local set = Tileset.Get(self._paintSet)
+	if not set then return nil end
+	local cx, cy = Tileset.WorldToCell(set, wx, wy)
+	local ccx, ccy = Tileset.CellCenter(set, cx, cy)
+	local sectorId = SectorEditPicking2D.SectorAt(self._doc, ccx, ccy)
+	if not sectorId then return nil end
+	return sectorId, cx, cy, set
+end
+
+-- True when `cur` already holds exactly what the brush would write. Repainting
+-- an identical cell is a no-op for the document, so dragging back and forth over
+-- one cell doesn't mark the stroke dirty and force a pointless rebuild on
+-- release.
+function SectorEditOverlay:_tileUnchanged(cur): boolean
+	return cur ~= nil
+		and cur.set == self._paintSet and cur.tile == self._paintTile
+		and (cur.rot or 0) == self._paintRot
+		and (cur.flipX or false) == self._paintFlipX
+		and (cur.flipY or false) == self._paintFlipY
+end
+
+function SectorEditOverlay:_brushDef()
+	return {
+		set = self._paintSet, tile = self._paintTile,
+		rot = self._paintRot, flipX = self._paintFlipX, flipY = self._paintFlipY,
+	}
+end
+
+-- Paints or erases one FLAT cell (floor or ceiling, per the active layer).
+-- Returns true when the document actually changed — a stroke that changed
+-- nothing skips its commit entirely.
+function SectorEditOverlay:_paintCell(wx: number, wy: number, erase: boolean): boolean
+	local layer = self._paintLayer
+	if layer ~= "floor" and layer ~= "ceiling" then return false end
+	local sectorId, cx, cy = self:_cellAt(wx, wy)
+	if not sectorId then return false end
+	if erase then
+		local removed = self._doc:EraseSurfaceTile(layer, sectorId, cx, cy)
+		-- Bumped mid-stroke, not just at the release commit, so cells appear
+		-- and disappear under the brush as you drag rather than all at once
+		-- when the mouse comes up.
+		if removed then self._tileGen += 1 end
+		return removed
+	end
+	if not self._paintTile then return false end
+	if self:_tileUnchanged(self._doc:GetSurfaceTile(layer, sectorId, cx, cy)) then
+		return false
+	end
+	self._doc:PaintSurfaceTile(layer, sectorId, cx, cy, self:_brushDef())
+	self._tileGen += 1
+	return true
+end
+
+-- Resolves a first-person wall hit to the cell address it lands on:
+-- (sectorId, holeIndex, edgePos, part, cu, cv), or nil when the point is not on
+-- a paintable wall surface.
+--
+-- `sectorId` is supplied by the caller rather than derived here: which of a
+-- shared boundary's two faces you are looking at is a question about the
+-- CAMERA, not about the hit point (both faces occupy the same x, y), and only
+-- GameManager holds the camera. Once the sector is fixed,
+-- NearestEdgeOfSector has exactly one answer — see its header on why the
+-- unqualified NearestEdge does not.
+--
+-- `part` comes from where the hit height falls relative to the neighbour's
+-- floor and ceiling, restating SectorGeometry.Build's own quad rules against
+-- the live document. A hit in the portal OPENING between a lower and an upper
+-- step is on no surface at all and resolves to nil rather than guessing a
+-- neighbouring part.
+local WALL_PICK_PX = 12  -- matches the FP click-select handler's edge tolerance
+
+function SectorEditOverlay:_wallCellAt(wx: number, wy: number, wz: number, sectorId: number)
+	if not self._doc then return nil end
+	local set = Tileset.Get(self._paintSet)
+	if not set then return nil end
+	local sec = self._doc:GetSector(sectorId)
+	if not sec then return nil end
+	local holeIndex, edgePos = SectorEditPicking2D.NearestEdgeOfSector(
+		self._doc, sectorId, wx, wy, WALL_PICK_PX)
+	if not edgePos then return nil end
+
+	local part
+	local nb = SectorEditPicking2D.NeighborAcrossEdge(self._doc, sectorId, holeIndex, edgePos)
+	if not nb then
+		part = "mid"
+	else
+		local other = self._doc:GetSector(nb)
+		local lo0, lo1 = math.min(sec.floorZ, other.floorZ), math.max(sec.floorZ, other.floorZ)
+		local up0, up1 = math.min(sec.ceilZ, other.ceilZ), math.max(sec.ceilZ, other.ceilZ)
+		if lo1 > lo0 and wz >= lo0 and wz <= lo1 then
+			part = "lower"
+		elseif up1 > up0 and wz >= up0 and wz <= up1 then
+			part = "upper"
+		else
+			return nil
+		end
+	end
+
+	local cw, ch = Tileset.CellSize(set)
+	local u = SectorEditPicking2D.EdgeProjection(self._doc, sectorId, holeIndex, edgePos, wx, wy)
+	return sectorId, holeIndex, edgePos, part,
+		math.floor(u / cw), math.floor((wz - sec.floorZ) / ch)
+end
+
+function SectorEditOverlay:_paintWallCell(wx: number, wy: number, wz: number, sectorId: number, erase: boolean): boolean
+	local sid, holeIndex, edgePos, part, cu, cv = self:_wallCellAt(wx, wy, wz, sectorId)
+	if not sid then return false end
+	if erase then
+		local removed = self._doc:EraseWallTile(sid, holeIndex, edgePos, part, cu, cv)
+		if removed then self._tileGen += 1 end
+		return removed
+	end
+	if not self._paintTile then return false end
+	if self:_tileUnchanged(self._doc:GetWallTile(sid, holeIndex, edgePos, part, cu, cv)) then
+		return false
+	end
+	self._doc:PaintWallTile(sid, holeIndex, edgePos, part, cu, cv, self:_brushDef())
+	self._tileGen += 1
+	return true
+end
+
+-- ---- Public stroke API, view-agnostic ----
+-- The 2-D overlay drives these from its own mouse handlers; first-person
+-- editing drives the SAME four from GameManager against the crosshair hit
+-- (lastFpHit). Deliberately one implementation rather than a parallel FP copy:
+-- the paint rules that matter — cell ownership by center, no-op detection,
+-- one commit per stroke — are exactly the ones that would silently drift apart
+-- if each view grew its own.
+--
+-- These do NOT depend on the overlay's container being visible, which is what
+-- lets them work in FP where the overlay is hidden.
+function SectorEditOverlay:BeginPaintStroke(erase: boolean?)
+	self._paintStroke = { erase = erase and true or false, changed = false }
+end
+
+function SectorEditOverlay:PaintStrokeAt(wx: number, wy: number)
+	local stroke = self._paintStroke
+	if not stroke then return end
+	if self:_paintCell(wx, wy, stroke.erase) then
+		stroke.changed = true
+	end
+end
+
+-- The wall-layer stroke advance. Separate from PaintStrokeAt rather than
+-- overloaded onto it because a wall cell needs strictly more than a map point:
+-- the hit HEIGHT (which of the linedef's quads, and how far up it) and the
+-- sector whose face is being looked at. Everything downstream of the address —
+-- no-op detection, the generation bump, one commit per stroke — is the same
+-- code as every other layer.
+function SectorEditOverlay:PaintWallStrokeAt(wx: number, wy: number, wz: number, sectorId: number)
+	local stroke = self._paintStroke
+	if not stroke then return end
+	if self:_paintWallCell(wx, wy, wz, sectorId, stroke.erase) then
+		stroke.changed = true
+	end
+end
+
+-- Commits ONCE for the whole stroke, and not at all if nothing changed (a drag
+-- across void, or erasing already-empty cells). This is the mitigation for the
+-- single biggest cost in the painting path: commitDocumentEdit recompiles the
+-- map, re-rasterizes the whole top-down image and rebuilds the 3-D world.
+function SectorEditOverlay:EndPaintStroke()
+	local stroke = self._paintStroke
+	if not stroke then return end
+	self._paintStroke = nil
+	if stroke.changed then
+		self:_commitDoc()
+	end
+end
+
+function SectorEditOverlay:IsPaintStrokeActive(): boolean
+	return self._paintStroke ~= nil
+end
+
+function SectorEditOverlay:EyedropAt(wx: number, wy: number)
+	self:_eyedropCell(wx, wy)
+end
+
+function SectorEditOverlay:EyedropWallAt(wx: number, wy: number, wz: number, sectorId: number)
+	local sid, holeIndex, edgePos, part, cu, cv = self:_wallCellAt(wx, wy, wz, sectorId)
+	if not sid then return end
+	self:_adoptTile(self._doc:GetWallTile(sid, holeIndex, edgePos, part, cu, cv))
+end
+
+-- Alt+click: adopt whatever is already painted under the cursor, on the active
+-- flat layer.
+function SectorEditOverlay:_eyedropCell(wx: number, wy: number)
+	local layer = self._paintLayer
+	if layer ~= "floor" and layer ~= "ceiling" then return end
+	local sectorId, cx, cy = self:_cellAt(wx, wy)
+	if not sectorId then return end
+	self:_adoptTile(self._doc:GetSurfaceTile(layer, sectorId, cx, cy))
+end
+
+function SectorEditOverlay:_adoptTile(rec)
+	if not rec then return end
+	self:SetPaintTile(rec.set, rec.tile, rec.rot, rec.flipX, rec.flipY)
+	if self._onEyedrop then
+		self._onEyedrop(rec.set, rec.tile)
+	end
 end
 
 function SectorEditOverlay:_connectInput()
@@ -313,6 +671,21 @@ function SectorEditOverlay:_connectInput()
 			local cx, cy = screenToCanvas(canvas, input.Position.X, input.Position.Y)
 			local wx, wy = SectorEditPicking2D.ScreenToWorld(self._camX, self._camY, self._zoom, cx, cy)
 			local tol = PICK_PX / self._zoom
+			-- Paint mode reinterprets the click BEFORE the selection hierarchy
+			-- is consulted at all — _pickPrecise is never reached, so painting
+			-- can't disturb or replace the current selection.
+			if self._paintMode then
+				if UserInputService:IsKeyDown(Enum.KeyCode.LeftAlt)
+					or UserInputService:IsKeyDown(Enum.KeyCode.RightAlt) then
+					self:_eyedropCell(wx, wy)
+					return
+				end
+				local erase = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
+					or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
+				self:BeginPaintStroke(erase)
+				self:PaintStrokeAt(wx, wy)
+				return
+			end
 			if self._drawKind then
 				-- Snap to an existing vertex within the normal pick tolerance
 				-- if one's close enough, so shared boundaries weld reliably —
@@ -436,7 +809,15 @@ function SectorEditOverlay:_connectInput()
 			-- reads for the instant-creation/split keybinds.
 			self._lastMouseX, self._lastMouseY = input.Position.X, input.Position.Y
 		end
-		if (self._draggingVertexId or self._draggingEntity) and input.UserInputType == Enum.UserInputType.MouseMovement then
+		if self._paintStroke and input.UserInputType == Enum.UserInputType.MouseMovement then
+			-- Drag painting. Every cell the cursor crosses is written as it
+			-- goes; only the commit is deferred to release (see _paintStroke's
+			-- constructor note). Cells the stroke re-crosses cost nothing —
+			-- _paintCell short-circuits an identical repaint.
+			local cx, cy = screenToCanvas(canvas, input.Position.X, input.Position.Y)
+			local wx, wy = SectorEditPicking2D.ScreenToWorld(self._camX, self._camY, self._zoom, cx, cy)
+			self:PaintStrokeAt(wx, wy)
+		elseif (self._draggingVertexId or self._draggingEntity) and input.UserInputType == Enum.UserInputType.MouseMovement then
 			-- Ghost preview only — no document mutation until release (see
 			-- the constructor's note on why this is the drag's whole safety
 			-- story: an in-progress drag can never leave the document in a
@@ -487,6 +868,13 @@ function SectorEditOverlay:_connectInput()
 		if not self._container.Visible then return end
 		if input.UserInputType == Enum.UserInputType.MouseButton3 then
 			self._panning = false
+		elseif input.UserInputType == Enum.UserInputType.MouseButton1 and self._paintStroke then
+			-- ONE commit for the whole stroke, and none at all if the stroke
+			-- was a no-op (dragging across void, or erasing already-empty
+			-- cells). This is the mitigation for the single biggest cost in the
+			-- painting path: commitDocumentEdit recompiles the map and
+			-- re-rasterizes the entire top-down image.
+			self:EndPaintStroke()
 		elseif input.UserInputType == Enum.UserInputType.MouseButton1 and self._draggingVertexId then
 			-- The actual mutation happens exactly here, on release — the
 			-- commit pipeline (GameManager.commitDocumentEdit) then
@@ -496,9 +884,7 @@ function SectorEditOverlay:_connectInput()
 			self._doc:MoveVertex(self._draggingVertexId, self._dragPreviewX, self._dragPreviewY)
 			self._draggingVertexId = nil
 			self._dragPreviewX, self._dragPreviewY = nil, nil
-			if self._onCommit then
-				self._onCommit()
-			end
+			self:_commitDoc()
 		elseif input.UserInputType == Enum.UserInputType.MouseButton1 and self._draggingEntity then
 			-- Same release-time-mutation story as vertex dragging above, via
 			-- the matching per-kind setter (all take (id, {x=, y=})).
@@ -506,9 +892,7 @@ function SectorEditOverlay:_connectInput()
 			self._doc[setter](self._doc, self._draggingEntity.id, { x = self._dragPreviewX, y = self._dragPreviewY })
 			self._draggingEntity = nil
 			self._dragPreviewX, self._dragPreviewY = nil, nil
-			if self._onCommit then
-				self._onCommit()
-			end
+			self:_commitDoc()
 		elseif input.UserInputType == Enum.UserInputType.MouseButton1 and self._groupDrag then
 			-- Same release-time-mutation story as single-item drag, but for
 			-- every captured member — ONE MoveVertex/Set* call per member,
@@ -522,9 +906,7 @@ function SectorEditOverlay:_connectInput()
 				self._doc[ENTITY_SETTER[e.kind]](self._doc, e.id, { x = e.x + gd.dx, y = e.y + gd.dy })
 			end
 			self._groupDrag = nil
-			if self._onCommit then
-				self._onCommit()
-			end
+			self:_commitDoc()
 		end
 	end
 
@@ -694,9 +1076,17 @@ end
 -- position clicks/drags derive from guarantees this can never drift from
 -- them again.
 function SectorEditOverlay:_mouseWorldPos(): (number, number)
-	local cx, cy = screenToCanvas(self._canvas, self._lastMouseX, self._lastMouseY)
-	local wx, wy = SectorEditPicking2D.ScreenToWorld(self._camX, self._camY, self._zoom, cx, cy)
+	local wx, wy = self:_mouseWorldPosRaw()
 	return SectorEditPicking2D.SnapToGrid(wx, wy, self._gridSize)
+end
+
+-- The same cursor position WITHOUT grid snapping. Surface painting wants this:
+-- a cell is quantized by the TILESET's own tile size (Tileset.WorldToCell), not
+-- by the editor's _gridSize preference, and pre-snapping to a 32px grid would
+-- make every other 16px cell unreachable.
+function SectorEditOverlay:_mouseWorldPosRaw(): (number, number)
+	local cx, cy = screenToCanvas(self._canvas, self._lastMouseX, self._lastMouseY)
+	return SectorEditPicking2D.ScreenToWorld(self._camX, self._camY, self._zoom, cx, cy)
 end
 
 -- (grid step, world px) — 0 means off. Read by GameManager's Grid textbox on
@@ -769,9 +1159,7 @@ function SectorEditOverlay:_createAtMouse(kind: string)
 	end
 	print(string.format("[TDFrame] editor: placed %s #%s at (%.1f, %.1f)", kind, tostring(newId), wx, wy))
 	self:_setSelection({ kind = kind, id = newId })
-	if self._onCommit then
-		self._onCommit()
-	end
+	self:_commitDoc()
 end
 
 -- Public wrappers for GameManager's ContextActionService-based C/P handling
@@ -889,9 +1277,7 @@ function SectorEditOverlay:_pasteClipboard()
 		local newHoleIndex = doc:AddHole(targetSectorId, translated)
 		self:_setSelection({ kind = "edge", sectorId = targetSectorId, holeIndex = newHoleIndex, pos = 1 })
 	end
-	if self._onCommit then
-		self._onCommit()
-	end
+	self:_commitDoc()
 end
 
 -- Resolves one drawn point (either draw mode) against EXISTING geometry:
@@ -976,9 +1362,7 @@ function SectorEditOverlay:_toggleDrawSector()
 	self._drawKind = nil
 	self._drawPoints = {}
 	self._drawInherit = nil
-	if self._onCommit then
-		self._onCommit()
-	end
+	self:_commitDoc()
 end
 
 -- H: not drawing -> enter hole-draw mode (clearing selection; holes have no
@@ -1022,9 +1406,7 @@ function SectorEditOverlay:_toggleDrawHole()
 	self:_setSelection({ kind = "sector", id = targetSectorId })
 	self._drawKind = nil
 	self._drawPoints = {}
-	if self._onCommit then
-		self._onCommit()
-	end
+	self:_commitDoc()
 end
 
 -- R: not drawing -> enter room-draw mode (clearing selection; like holes, no
@@ -1082,9 +1464,7 @@ function SectorEditOverlay:_toggleDrawRoom()
 	self:_setSelection({ kind = "sector", id = newId })
 	self._drawKind = nil
 	self._drawPoints = {}
-	if self._onCommit then
-		self._onCommit()
-	end
+	self:_commitDoc()
 end
 
 -- U: discard every placed point and exit draw mode (either kind). No
@@ -1113,9 +1493,7 @@ function SectorEditOverlay:_splitSelectedEdge()
 	local px, py = SectorEditPicking2D.ClosestPointOnEdge(self._doc, sel.sectorId, sel.holeIndex, sel.pos, wx, wy)
 	local newVid = self._doc:SplitEdge(sel.sectorId, sel.pos, px, py, sel.holeIndex)
 	self:_setSelection({ kind = "vertex", id = newVid })
-	if self._onCommit then
-		self._onCommit()
-	end
+	self:_commitDoc()
 end
 
 -- Enters editing view: seeds the free camera from wherever the normal
@@ -1127,14 +1505,35 @@ end
 -- different documents just get repositioned, since each id numbers from 1
 -- independently per SectorDocument instance and nothing here relies on
 -- cross-document identity).
-function SectorEditOverlay:Show(doc)
+-- Binds the live document WITHOUT showing the 2-D view. Separate from Show()
+-- because first-person editing never calls Show() — GameManager's "editing"
+-- onEnter takes the Hide() branch when it starts in FP — yet FP painting still
+-- routes through this object's paint methods, which need the document. Before
+-- this existed, entering the editor directly in FP left _doc nil and the first
+-- paint click threw inside SectorEditPicking2D.SectorAt.
+--
+-- Mirrors SectorEditPanel:SetDocument, and is called from the same place.
+function SectorEditOverlay:SetDocument(doc)
 	self._doc = doc
+	self._tileGen += 1  -- painted-cell labels were pooled against the old document
+end
+
+function SectorEditOverlay:Show(doc)
+	self:SetDocument(doc)
 	local camX, camY, zoom = self._topDown:GetCamera()
 	self._camX, self._camY, self._zoom = camX, camY, zoom
 	self._selection = {}
 	self._drawKind = nil
 	self._drawPoints = {}
 	self._drawInherit = nil
+	-- Paint MODE and the chosen tile persist across Show()/Hide() (editor
+	-- preferences, like _gridSize and _clipboard); an in-progress STROKE does
+	-- not — see Hide().
+	self._paintStroke = nil
+	-- A different map (or the same one edited elsewhere) may be behind this
+	-- Show(): force the painted-cell layer to rebuild rather than trusting
+	-- labels pooled against the previous document.
+	self._tileGen += 1
 	self._container.Visible = true
 end
 
@@ -1151,6 +1550,18 @@ function SectorEditOverlay:Hide()
 	self._drawKind = nil
 	self._drawPoints = {}
 	self._drawInherit = nil
+	-- A stroke left armed across a Hide() would keep painting on the next
+	-- mouse-move in a different state/view entirely — the same hazard the three
+	-- drag fields above are cleared for. Unlike those, a paint stroke has
+	-- ALREADY written its cells to the document by this point, so it is FLUSHED
+	-- rather than simply dropped: releasing the mouse is what normally triggers
+	-- the commit, and switching view (G) or leaving the editor (B) mid-drag
+	-- would otherwise leave those cells sitting in the document with the
+	-- compiled map never rebuilt around them.
+	self:EndPaintStroke()
+	if self._paintHover then
+		self._paintHover.Visible = false
+	end
 end
 
 -- Returns the tagged selection ARRAY (see the constructor's field comment) —
@@ -1292,10 +1703,165 @@ function SectorEditOverlay:_buildSelectedSets()
 	return vSel, eSel, entSel
 end
 
+-- Painted floor cells, pooled and viewport-culled. Skipped entirely while the
+-- camera and the paint generation are both unchanged (see the _tileLabels
+-- constructor note) — this is the one part of the overlay that does NOT rebuild
+-- every frame.
+--
+-- CLIPPING, honestly: a cell is a rectangular ImageLabel, so a cell at a
+-- sector's boundary can overhang the edge by up to half its width. Exact
+-- polygon clipping is not achievable with rectangular GUI instances against
+-- arbitrary sector shapes. That is accepted HERE because this is a schematic
+-- editor view (black background, no floor rendering at all), and because
+-- ownership is decided by the cell CENTER so overhang is bounded. The gameplay
+-- raster clips exactly, per-pixel, against the same trapezoid spans it already
+-- walks — the authoritative picture is the one the player sees.
+--
+-- Cells whose center no longer lies in their owning sector (orphans, from a
+-- sector reshaped after painting) are skipped rather than drawn, matching the
+-- "warn, don't delete" policy: the record survives in the document and returns
+-- if the sector is pulled back, but it doesn't render meanwhile.
+function SectorEditOverlay:_drawTiles(camX, camY, zoom)
+	-- Which flat layer this view is showing. Ceilings replace floors while that
+	-- layer is armed — a plan view can't stack them legibly, and painting a
+	-- ceiling you cannot see is worse than temporarily hiding the floor. The
+	-- wall layer has no 2-D footprint at all, so it falls back to showing floors
+	-- as context.
+	local layer = if self._paintLayer == "ceiling" then "ceiling" else "floor"
+	local key = string.format("%s|%d|%.2f|%.2f|%.4f", layer, self._tileGen, camX, camY, zoom)
+	if key == self._tileDrawKey then return end
+	self._tileDrawKey = key
+
+	local present = {}
+	-- Top-left-anchored camera — see SectorEditPicking2D.ViewBounds. Computing
+	-- this inline as camX +/- viewW/2 (a centered camera) is what made painted
+	-- cells vanish past the middle of the screen.
+	local minX, minY, maxX, maxY = SectorEditPicking2D.ViewBounds(camX, camY, zoom, CANVAS_W, CANVAS_H)
+
+	for _, rec in ipairs(self._doc:SurfaceTiles(layer)) do
+		local set = Tileset.Get(rec.set)
+		if set then
+			local x0, y0, x1, y1 = Tileset.CellBounds(set, rec.cx, rec.cy)
+			-- Viewport cull first: the cheapest possible rejection, and the
+			-- reason a large painted map stays affordable to pan around.
+			if x1 >= minX and x0 <= maxX and y1 >= minY and y0 <= maxY then
+				local ccx, ccy = Tileset.CellCenter(set, rec.cx, rec.cy)
+				if SectorEditPicking2D.SectorAt(self._doc, ccx, ccy) == rec.sectorId then
+					local lk = rec.sectorId .. ":" .. rec.cx .. ":" .. rec.cy
+					local label = self._tileLabels[lk]
+					if not label then
+						label = Instance.new("ImageLabel")
+						label.Name                   = "Tile_" .. lk
+						label.BackgroundTransparency = 1
+						label.BorderSizePixel        = 0
+						label.ScaleType              = Enum.ScaleType.Stretch
+						label.ResampleMode           = Enum.ResamplerMode.Pixelated
+						label.ZIndex                 = 62
+						label.Parent                 = self._container
+						self._tileLabels[lk] = label
+					end
+					local sx, sy = SectorEditPicking2D.WorldToScreen(camX, camY, zoom, x0, y0)
+					local ex, ey = SectorEditPicking2D.WorldToScreen(camX, camY, zoom, x1, y1)
+					label.Position = scalePos(sx, sy)
+					label.Size     = scaleSize(ex - sx, ey - sy)
+					if Tileset.IsPlaceholder(set) then
+						-- No artwork yet: the hashed swatch stands in, matching
+						-- what the palette shows for the same tile.
+						label.Image                  = ""
+						label.BackgroundTransparency = 0
+						label.BackgroundColor3       = Color3.fromHSV(Tileset.PlaceholderHSV(rec.tile))
+					else
+						local px, py, pw, ph = Tileset.PixelRect(set, rec.tile)
+						if px then
+							label.Image                  = set.image
+							label.ImageRectOffset        = Vector2.new(px, py)
+							label.ImageRectSize          = Vector2.new(pw, ph)
+							-- Opaque floor-toned base BEHIND the tile art, not a
+							-- transparent one. Tiles that intentionally cover only
+							-- part of their cell — cliff edges, corners, side
+							-- blocks — are authored with a transparent margin, and
+							-- over this overlay's black background that margin
+							-- reads as a black hole punched in the floor. In game
+							-- the same margin reveals the sector's floor texture,
+							-- so standing in for it here keeps the editor honest
+							-- about what the map will actually look like.
+							label.BackgroundTransparency = 0
+							label.BackgroundColor3       = COL_TILE_BASE
+						else
+							-- Tile key not in this atlas (renamed or removed):
+							-- show it as a hard magenta so the mistake is
+							-- visible in the editor instead of silently blank.
+							label.Image                  = ""
+							label.BackgroundTransparency = 0
+							label.BackgroundColor3       = Color3.fromRGB(255, 0, 255)
+						end
+					end
+					present[lk] = true
+				end
+			end
+		end
+	end
+
+	for lk, label in pairs(self._tileLabels) do
+		if not present[lk] then
+			label:Destroy()
+			self._tileLabels[lk] = nil
+		end
+	end
+end
+
+-- Brush preview: a single reused outline Frame over the cell the cursor is on,
+-- coloured by what the click would actually DO — yellow paint, red erase, gray
+-- when the cell is over void and the click would be ignored. One Frame, not a
+-- pooled set, because the brush is exactly one cell.
+function SectorEditOverlay:_drawPaintHover(camX, camY, zoom)
+	local hover = self._paintHover
+	if not self._paintMode then
+		if hover then hover.Visible = false end
+		return
+	end
+	if not hover then
+		hover = Instance.new("Frame")
+		hover.Name                   = "PaintHover"
+		hover.BackgroundTransparency = 0.55
+		hover.BorderSizePixel        = 0
+		hover.ZIndex                 = 67
+		hover.Parent                 = self._container
+		self._paintHover = hover
+	end
+
+	local wx, wy = self:_mouseWorldPosRaw()
+	local set = Tileset.Get(self._paintSet)
+	-- No brush preview on the wall layer: there is no 2-D cell for a click to
+	-- land on, and a hover square implying otherwise would be a lie. The banner
+	-- carries the explanation.
+	if not set or self._paintLayer == "wall" then
+		hover.Visible = false
+		return
+	end
+	local cx, cy = Tileset.WorldToCell(set, wx, wy)
+	local x0, y0, x1, y1 = Tileset.CellBounds(set, cx, cy)
+	local sx, sy = SectorEditPicking2D.WorldToScreen(camX, camY, zoom, x0, y0)
+	local ex, ey = SectorEditPicking2D.WorldToScreen(camX, camY, zoom, x1, y1)
+	hover.Position = scalePos(sx, sy)
+	hover.Size     = scaleSize(ex - sx, ey - sy)
+	local sectorId = self:_cellAt(wx, wy)
+	if not sectorId then
+		hover.BackgroundColor3 = Color3.fromRGB(110, 110, 120)  -- over void: no-op
+	elseif self._paintStroke and self._paintStroke.erase then
+		hover.BackgroundColor3 = Color3.fromRGB(230, 70, 70)
+	else
+		hover.BackgroundColor3 = COL_SEL
+	end
+	hover.Visible = true
+end
+
 function SectorEditOverlay:_redraw()
 	local doc = self._doc
 	local camX, camY, zoom = self._camX, self._camY, self._zoom
 	self:_drawGrid(camX, camY, zoom)
+	self:_drawTiles(camX, camY, zoom)
+	self:_drawPaintHover(camX, camY, zoom)
 	if self._playerX then
 		local sx, sy = SectorEditPicking2D.WorldToScreen(camX, camY, zoom, self._playerX, self._playerY)
 		self._playerMarker.Position = scalePos(sx, sy)

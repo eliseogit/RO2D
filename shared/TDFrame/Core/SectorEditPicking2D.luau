@@ -18,6 +18,22 @@ function SectorEditPicking2D.WorldToScreen(camX, camY, zoom, wx, wy): (number, n
 	return (wx - camX) * zoom, (wy - camY) * zoom
 end
 
+-- The world-space rect currently visible on a canvasW x canvasH screen, as
+-- (minX, minY, maxX, maxY).
+--
+-- The edit camera is TOP-LEFT anchored, not centered: ScreenToWorld above maps
+-- screen (0,0) to world (camX, camY), so the visible span runs from camX
+-- FORWARD by one viewport, not outward by half a viewport in each direction.
+-- That distinction is easy to get backwards — assuming a centered camera here
+-- shifts the rect half a screen up-left, which culls anything past the middle
+-- of the view while still drawing correctly-positioned things in the top-left
+-- corner (the symptom looks like "it only renders in one quadrant", not like a
+-- transform bug). Given as a named, tested function so viewport culling has one
+-- answer instead of each caller re-deriving it.
+function SectorEditPicking2D.ViewBounds(camX, camY, zoom, canvasW, canvasH): (number, number, number, number)
+	return camX, camY, camX + canvasW / zoom, camY + canvasH / zoom
+end
+
 -- Nearest entry in an id-keyed {id -> {x=, y=, ...}} table to (wx, wy) within
 -- maxDist world px. Returns id, distance — or nil if nothing is close enough.
 -- Generic over vertices, objects, emitters, interactables, exits — anything
@@ -130,6 +146,87 @@ function SectorEditPicking2D.NearestEdge(doc, wx: number, wy: number, maxDist: n
 	end
 	if not bestDist2 then return nil end
 	return bestSectorId, bestHoleIndex, bestPos, math.sqrt(bestDist2)
+end
+
+-- Nearest edge belonging to ONE specific sector. Returns holeIndex (nil = outer
+-- loop), edgePos, distance — or nil when nothing of that sector is close enough.
+--
+-- NearestEdge above scans every sector and returns whichever edge is nearest
+-- overall, which is exactly wrong for surface painting a wall: a shared boundary
+-- is TWO coincident edges, one in each sector's loop, both at distance zero from
+-- a hit on it. Which one NearestEdge returns depends on pairs() order over the
+-- sector table — so the same click could paint the near room's face or the far
+-- room's, unpredictably and differently between runs. Wall painting resolves the
+-- sector FIRST (from which side of the linedef the camera is on) and then asks
+-- this for the edge, which has exactly one answer.
+function SectorEditPicking2D.NearestEdgeOfSector(doc, sectorId: number, wx: number, wy: number, maxDist: number)
+	local sec = doc:GetSector(sectorId)
+	if not sec then return nil end
+	local vertices = doc:Vertices()
+	local bestHoleIndex, bestPos, bestDist2 = nil, nil, nil
+
+	local function scanLoop(loop, holeIndex)
+		local n = #loop
+		for i = 1, n do
+			local v1 = vertices[loop[i]]
+			local v2 = vertices[loop[i % n + 1]]
+			local d2 = pointSegmentDist2(wx, wy, v1.x, v1.y, v2.x, v2.y)
+			if d2 <= maxDist * maxDist and (not bestDist2 or d2 < bestDist2) then
+				bestHoleIndex, bestPos, bestDist2 = holeIndex, i, d2
+			end
+		end
+	end
+
+	scanLoop(sec.loop, nil)
+	for hi, hloop in ipairs(sec.holes or {}) do
+		scanLoop(hloop, hi)
+	end
+	if not bestDist2 then return nil end
+	return bestHoleIndex, bestPos, math.sqrt(bestDist2)
+end
+
+-- The sector on the OTHER side of one edge, or nil when the edge is solid (no
+-- sector shares it). Matches by the edge's two endpoint COORDINATES, in either
+-- direction — the same weld-by-coordinate rule SectorMapBuilder uses to fuse two
+-- authored loop edges into one two-sided linedef, restated against the live
+-- document so the editor can answer the question before any recompile.
+--
+-- Surface painting needs it to classify a wall into its "lower"/"upper"/"mid"
+-- parts: those exist only because the neighbour's floor or ceiling sits at a
+-- different height, and the document alone knows nothing of neighbours until
+-- asked. Returns nil for a hole loop's edge that nothing matches, which is the
+-- ordinary case for a solid pillar.
+function SectorEditPicking2D.NeighborAcrossEdge(doc, sectorId: number, holeIndex: number?, edgePos: number)
+	local sec = doc:GetSector(sectorId)
+	if not sec then return nil end
+	local loop = if holeIndex then sec.holes and sec.holes[holeIndex] else sec.loop
+	if not loop or not loop[edgePos] then return nil end
+	local vertices = doc:Vertices()
+	local n = #loop
+	local a = vertices[loop[edgePos]]
+	local b = vertices[loop[edgePos % n + 1]]
+
+	local function matches(loop2, i)
+		local m = #loop2
+		local c = vertices[loop2[i]]
+		local d = vertices[loop2[i % m + 1]]
+		return (c.x == a.x and c.y == a.y and d.x == b.x and d.y == b.y)
+			or (c.x == b.x and c.y == b.y and d.x == a.x and d.y == a.y)
+	end
+
+	for otherId, other in pairs(doc:Sectors()) do
+		if otherId ~= sectorId then
+			for i = 1, #other.loop do
+				if matches(other.loop, i) then return otherId end
+			end
+			for _, hloop in ipairs(other.holes or {}) do
+				for i = 1, #hloop do
+					if matches(hloop, i) then return otherId end
+				end
+			end
+		end
+	end
+	return nil
 end
 
 -- Closest point on a specific edge (sectorId, edgePos, holeIndex — the exact

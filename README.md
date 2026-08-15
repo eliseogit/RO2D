@@ -69,9 +69,9 @@ and this is the only automated check that exists (there is no CI yet).
 ### Adding tests: the 200-register ceiling
 
 `tests/sector-asserts.luau` is appended to a large generated chunk, and Luau
-caps a function at **200 local registers**. Top-level locals are never freed
-before end-of-chunk, so the tail of the file has no headroom. New sections must
-either sit mid-file or wrap their body:
+caps a function at **200 local registers**. Chunk-level locals are never freed
+before end-of-chunk, so they accumulate for the whole file. New sections should
+wrap their body:
 
 ```lua
 do
@@ -82,8 +82,25 @@ do
 end
 ```
 
-Adding a module to `sector-smoke.sh` also costs one top-level register. The
-convention is documented in-file at the SectorAcoustics section banner.
+`do ... end` alone is **not** enough — a bare block recycles registers between
+blocks, but each block still sees the same small chunk-level budget. Only a
+function body gets a fresh 200-register frame.
+
+Adding a module to `sector-smoke.sh` costs a chunk-level register plus the
+temporaries its inlined initializer needs, so budget a few rather than exactly
+one.
+
+**Measuring headroom** (do this before adding a module — don't guess):
+
+```sh
+# append N genuinely-live locals to the generated chunk and see if it still compiles
+for i in $(seq 1 N); do echo "local __z$i = {$i}"; done >> chunk.luau
+printf 'print('; for i in $(seq 1 N); do printf '__z%d[1]+' $i; done; echo '0)'
+```
+
+They must be **live at end of chunk** (used in that trailing `print`) — Luau
+optimizes unused constant locals away, so a naive probe reports far more
+headroom than exists. Current headroom is **~34** registers.
 
 ---
 
@@ -91,7 +108,7 @@ convention is documented in-file at the SectorAcoustics section banner.
 
 ```
 shared/TDFrame/
-  Config/     Sprites, Textures, Sounds, LightingConfig, Multiplayer
+  Config/     Sprites, Textures, Sounds, Tilesets, LightingConfig, Multiplayer
               (key-indexed registries; the KEY is the identity, not the asset id)
   Core/       the engine — see the pipeline below
   World/      authored maps (SectorFlat, SectorStep, SectorGauntlet)
@@ -146,11 +163,83 @@ from the tile era and does not produce a usable format).
    `V` draw sector, `H` draw hole, `R` draw room, `1`-`6` place object /
    emitter / interactable / exit / decal / sound, `J` split edge, `C`/`P`
    copy-paste, `Delete` remove).
-3. Press **X** to export. This serializes the live document to the console.
-4. Paste the result over the corresponding `World/*.luau`, keeping the
+3. Press **Y** for Surface Paint to paint per-cell art from a tileset, and
+   **L** to cycle which surface the brush writes to (floor / ceiling / wall).
+   Floors and ceilings paint in **both views** — drag over the map in 2-D, or
+   hold the mouse and aim at that surface in first person. Walls are
+   first-person only. `Shift` erases, `Alt` eyedrops. See below.
+4. Press **X** to export. This serializes the live document to the console.
+5. Paste the result over the corresponding `World/*.luau`, keeping the
    `compiled._document = B` tail.
-5. Run `sh tests/sector-smoke.sh` — the shipped-map invariants will catch a
+6. Run `sh tests/sector-smoke.sh` — the shipped-map invariants will catch a
    spawn that has fallen into the void or geometry that fails to weld.
+
+### Surface painting (tilesets)
+
+Sector geometry stays authoritative for topology, collision, portals, heights
+and wall boundaries. Painted tiles are a **visual surface layer over** it — a
+sector's `floorTex` remains the fallback wherever no cell is painted, so maps
+authored before this existed are unaffected.
+
+Tilesets live in [`Config/Tilesets.luau`](shared/TDFrame/Config/Tilesets.luau):
+one image holding a grid of tiles, with `imageW`/`imageH`, an optional
+`tileW`/`tileH` (default 16), and named `tiles` entries carrying 0-based
+`col`/`row`. Columns and rows are derived, not stored.
+
+A painted cell stores the tileset KEY and the tile KEY — never an asset id and
+never a column/row — so re-laying-out an atlas doesn't silently repaint every
+map. This is the same key-indirection `Sprites`/`Sounds` use, and the opposite
+of `Textures` (which stores raw ids).
+
+An entry whose `image` is missing or still a `YOUR_..._HERE` placeholder is
+**paintable anyway**: it renders as a per-tile colour swatch, so a level can be
+blocked out before any artwork exists. Point `image` at the real atlas later and
+the same map picks it up.
+
+**Three layers.** Floor and ceiling cells are addressed by GLOBAL grid
+coordinates (`floor(worldX / cellW)`) plus an owning sector, so reshaping a
+sector doesn't shift the art inside it. Cells that end up outside their sector
+after an edit are **kept and reported**, never deleted —
+`SectorDocument:ValidateTiles()` lists them (tagged by layer), and the renderers
+clip them away until the sector covers them again.
+
+A wall has no map-plane area, so wall cells use the wall's own frame instead:
+`(sectorId, holeIndex, edgePos, part, cu, cv)`, where `part` is `mid` / `lower` /
+`upper` — the three quad kinds a linedef can contribute — `cu` counts along the
+edge from its first vertex and `cv` counts up from the painting sector's own
+floor. Front and back of a shared boundary are separate surfaces, told apart by
+which sector's edge addresses them.
+
+Because a wall cell IS an `edgePos`, **`SectorDocument:SplitEdge` renumbers wall
+cells as part of the split** — every cell past the split point follows its edge,
+and the split edge's own cells are divided between the two halves by their
+centres. Without that, splitting a painted wall would silently relocate art onto
+a different wall.
+
+Painted floors render in **both** views: the top-down raster composites them over
+the sector floor, and first person clips each cell to its sector and maps it into
+one atlas rectangle (`SectorGeometry.ClipCellToSector` + `SectorMeshBuilder`).
+Ceilings and walls are 3-D only — the gameplay top-down view draws neither, and
+the level editor's own 2-D view swaps to showing the ceiling layer while it is
+armed. Cells inherit their surface's light everywhere.
+
+Tiles with a transparent margin — cliff edges, corners, side blocks — show the
+floor beneath rather than a black square. In 3-D that requires a
+`SurfaceAppearance` cloned from
+[`TDFrame/TileSurfaces/`](shared/TDFrame/TileSurfaces/README.md); **every new
+tileset needs a matching template there**, or its transparent margins render
+opaque (with a warning naming the missing file).
+
+Painting is **session-only until exported**. Press `X` and paste over the
+matching `World/*.luau`, same as any other edit — ending the playtest discards
+unexported paint.
+
+**Budget.** The binding constraint is Roblox's ~8 live `EditableMesh` per client.
+`SectorMeshBuilder` emits one mesh group per distinct `(texture, light)` pair, so
+every cell of one atlas at one light level shares a single group no matter which
+layer it is on or how many are painted. `BuildPlan` reports `liveGroups` and
+warns past the budget; painting from several atlases across several light levels
+is where it bites.
 
 ### The editor is Studio-only by construction
 

@@ -21,6 +21,7 @@
 local AssetService = game:GetService("AssetService")
 
 local SectorGeometry   = require(script.Parent.SectorGeometry)
+local Tileset          = require(script.Parent.Tileset)
 local PlayerAnimations = require(script.Parent.Parent.Player.PlayerAnimations)
 
 local SectorTopDown = {}
@@ -38,7 +39,10 @@ local DECAL_Z    = 2     -- above the world raster (1), below sprites/player (5+
 -- Floor-height shade ramp: lowest floor 0.75, highest 1.0 — subtle enough to
 -- keep the flat-2D look, strong enough that steps read. (New vs the old game,
 -- which had no heights to show.)
-local SHADE_LO, SHADE_HI = 0.75, 1.0
+-- Floor shade range now lives in Config/LightingConfig.sectorShading and is
+-- resolved by SectorGeometry.FloorShade, shared with the 3-D mesh builder.
+-- SectorGeometry keeps the same 0.75/1.0 as its fallback, so a caller that
+-- never calls SetLighting renders exactly as it always did.
 
 local FALLBACK_FLOOR = Color3.fromRGB(40, 40, 46)
 local FALLBACK_WALL  = Color3.fromRGB(150, 150, 160)
@@ -120,8 +124,15 @@ end
 
 -- Pre-shaded copy of a texture (per-channel multiply once, so the raster loop
 -- is a bare readu32/writeu32 per pixel). Cached per (texture, shade byte).
-local function shadedCopy(tex, shade, cache)
-	local key = tostring(tex) .. ":" .. math.floor(shade * 255)
+-- `keepAlpha` preserves the source's alpha channel instead of forcing every
+-- pixel opaque. Base surfaces (void fill, sector floors) deliberately force
+-- opacity — they are the bottom of the stack and a hole in them would expose
+-- raw buffer garbage. TILE ATLASES must not: a cliff edge, corner or side
+-- block is authored with transparent margin, and forcing alpha 255 turns that
+-- margin into solid BLACK (a fully transparent texel is normally RGB 0,0,0),
+-- which is exactly what it looked like before this flag existed.
+local function shadedCopy(tex, shade, cache, keepAlpha)
+	local key = tostring(tex) .. ":" .. math.floor(shade * 255) .. (keepAlpha and ":a" or "")
 	local hit = cache[key]
 	if hit then return hit end
 	local n = tex.w * tex.h
@@ -131,7 +142,7 @@ local function shadedCopy(tex, shade, cache)
 		buffer.writeu8(out, o,     math.floor(buffer.readu8(tex.buf, o)     * shade))
 		buffer.writeu8(out, o + 1, math.floor(buffer.readu8(tex.buf, o + 1) * shade))
 		buffer.writeu8(out, o + 2, math.floor(buffer.readu8(tex.buf, o + 2) * shade))
-		buffer.writeu8(out, o + 3, 255)
+		buffer.writeu8(out, o + 3, if keepAlpha then buffer.readu8(tex.buf, o + 3) else 255)
 	end
 	local entry = { buf = out, w = tex.w, h = tex.h }
 	cache[key] = entry
@@ -182,13 +193,103 @@ local function buildRaster(self, map, gen)
 	local fallbackFloor = solidTexture(FALLBACK_FLOOR)
 	local voidTex = textureFor(wallTexId, fallbackWall)
 
-	-- Floor-height shade range.
-	local minF, maxF = math.huge, -math.huge
-	for _, s in ipairs(map.sectors) do
-		if s.floorZ < minF then minF = s.floorZ end
-		if s.floorZ > maxF then maxF = s.floorZ end
+	-- Painted surface tiles, bucketed once per raster build into
+	-- tileGroups[compiledSectorIndex] = { group, ... }. Grouped by (sector,
+	-- tileset) rather than one flat grid because cell size is a per-TILESET
+	-- property: a 16px floor set and a 32px rug set in the same sector need
+	-- independent grids. Groups are sorted by tileset name so two sets
+	-- overlapping the same pixel layer deterministically instead of by
+	-- pairs() order. Cells are indexed rows-then-columns to match the
+	-- scanline walk below.
+	local tileGroups = {}
+	do
+		local painted = map.data.surfaceTiles and map.data.surfaceTiles.floor
+		if painted then
+			local bySector = {}
+			for _, rec in ipairs(painted) do
+				local set = Tileset.Get(rec.set)
+				-- sectorIndex is resolved at Compile time (SectorDocument's
+				-- surfaceTilesPayload); a cell whose tileset was deleted from
+				-- the config is skipped rather than crashing the raster.
+				if rec.sectorIndex and set then
+					local per = bySector[rec.sectorIndex]
+					if not per then
+						per = {}
+						bySector[rec.sectorIndex] = per
+					end
+					local grp = per[rec.set]
+					if not grp then
+						local cw, ch = Tileset.CellSize(set)  -- WORLD px, not atlas px
+						grp = { setName = rec.set, set = set, cellW = cw, cellH = ch, rows = {} }
+						per[rec.set] = grp
+					end
+					local row = grp.rows[rec.cy]
+					if not row then
+						row = {}
+						grp.rows[rec.cy] = row
+					end
+					row[rec.cx] = rec
+				end
+			end
+			for si, per in pairs(bySector) do
+				local list = {}
+				for _, grp in pairs(per) do
+					list[#list + 1] = grp
+				end
+				table.sort(list, function(a, b) return a.setName < b.setName end)
+				tileGroups[si] = list
+			end
+		end
 	end
-	local invRange = if maxF > minF then 1 / (maxF - minF) else 0
+
+	-- The shaded atlas for a painted cell plus that tile's pixel rect within
+	-- it, or nil when the art can't be resolved. Atlases run through the SAME
+	-- shadedCopy height-ramp x light multiply that sector floors use, so a
+	-- painted floor reads at the same brightness as the bare floor beside it
+	-- and the height ramp keeps conveying depth.
+	local placeholderCache = {}
+	local function tileSource(grp, rec, shade)
+		local set = grp.set
+		if Tileset.IsPlaceholder(set) then
+			-- No artwork yet: a flat shaded swatch, hashed from the tile key so
+			-- it matches what the palette and the editor overlay show for the
+			-- same tile. A 1x1 source samples correctly through the same math
+			-- as a real atlas rect.
+			local key = rec.tile .. ":" .. math.floor(shade * 255)
+			local hit = placeholderCache[key]
+			if not hit then
+				local hh, ss, vv = Tileset.PlaceholderHSV(rec.tile)
+				hit = solidTexture(Color3.fromHSV(hh, ss, math.clamp(vv * shade, 0, 1)))
+				hit.rx, hit.ry, hit.tw, hit.th = 0, 0, 1, 1
+				placeholderCache[key] = hit
+			end
+			return hit
+		end
+		local atlas = textureFor(set.image, nil)
+		if not atlas then return nil end
+		local rx, ry, tw, th = Tileset.PixelRect(set, rec.tile)
+		if not rx then return nil end
+		-- self._shadeCache directly, NOT the `shadeCache` local — that local is
+		-- declared further down, so referencing it here would silently resolve
+		-- to a nil global and fail the moment a real (non-placeholder) atlas is
+		-- painted. Same table either way.
+		local shaded = shadedCopy(atlas, shade, self._shadeCache, true)
+		-- Rescale the configured grid onto the DECODED image size: the tile
+		-- grid is authored against imageW/imageH, and an atlas re-exported at a
+		-- different resolution must still address the right sub-rectangle.
+		local kx, ky = shaded.w / set.imageW, shaded.h / set.imageH
+		return {
+			buf = shaded.buf, w = shaded.w, h = shaded.h,
+			rx = math.floor(rx * kx), ry = math.floor(ry * ky),
+			tw = math.max(1, math.floor(tw * kx)), th = math.max(1, math.floor(th * ky)),
+		}
+	end
+
+	-- Floor shading, from LightingConfig via SetLighting — the SAME helper the
+	-- 3-D mesh builder uses, so the two views can't drift apart on how bright a
+	-- given floor is (they did before this was shared: the raster ramped by
+	-- height while the mesh applied the sector's `light` alone).
+	local shadeFor = SectorGeometry.FloorShade(map, self._lightCfg)
 
 	-- Also session-scoped (on self, not call-local): keyed by (texture,
 	-- quantized shade byte), a pure function of those two things regardless
@@ -228,12 +329,17 @@ local function buildRaster(self, map, gen)
 			-- Sector floors: sweep trapezoids, clipped to the slice. Shade =
 			-- height ramp x the sector's authored light level.
 			for si, sec in ipairs(map.sectors) do
-				local shade = (SHADE_LO + (sec.floorZ - minF) * invRange * (SHADE_HI - SHADE_LO))
-					* (sec.light or 1)
+				local shade = shadeFor(si)
 				local base = textureFor(sec.floorTex, fallbackFloor)
 				local t = shadedCopy(base, shade, shadeCache)
 				local sx = t.w / TILE_PX
 				local sy = t.h / TILE_PX
+				-- Painted surface tiles for THIS sector, if any. Resolved to a
+				-- per-cell lookup once per sector rather than searched per
+				-- pixel; nil when the sector has no painted cells, which makes
+				-- the whole tile path cost exactly one nil check for every map
+				-- authored before surface painting existed.
+				local groups = tileGroups[si]
 				for _, tz in ipairs(SectorGeometry.Trapezoids(map, si)) do
 					local pyA = math.max(math.floor(tz.y0 + 0.5), y0) - y0
 					local pyB = math.min(math.ceil(tz.y1 - 0.5), y0 + h) - y0 - 1
@@ -252,6 +358,70 @@ local function buildRaster(self, map, gen)
 							local tx = math.floor(((x0 + px) % TILE_PX) * sx) % t.w
 							buffer.writeu32(buf, rowOff + px * 4,
 								buffer.readu32(t.buf, (texRow + tx) * 4))
+						end
+						-- Painted cells: a SOURCE SWAP over the span that was
+						-- just filled, not a separate pass. Reusing the span
+						-- the floor already computed is what makes cell-to-
+						-- sector clipping exact and free — the span IS the
+						-- sector's interior on this row, so a cell can never
+						-- bleed past a wall, into a hole, or across a concave
+						-- notch, with no polygon clipper anywhere.
+						if groups then
+							local worldY = y0 + py
+							local wxA, wxB = x0 + pxA, x0 + pxB
+							for _, grp in ipairs(groups) do
+								local cy = math.floor(worldY / grp.cellH)
+								local rowCells = grp.rows[cy]
+								if rowCells then
+									-- Walk the span in cell-sized runs, so the
+									-- per-cell lookup is hoisted out of the
+									-- per-pixel loop rather than repeated for
+									-- every texel. Tileset.CellRange owns the
+									-- boundary math (and is headless-tested for
+									-- exact, gapless coverage of the span).
+									local cxA, cxB = Tileset.CellRange(grp.set, wxA, wxB)
+									for cx = cxA, cxB do
+										local rec = rowCells[cx]
+										if rec then
+											local cellX0 = cx * grp.cellW
+											local runA = math.max(cellX0, wxA) - x0
+											local runB = math.min(cellX0 + grp.cellW - 1, wxB) - x0
+											local src = runB >= runA and tileSource(grp, rec, shade)
+											if src then
+												local vy = math.floor((worldY - cy * grp.cellH) / grp.cellH * src.th)
+												if vy >= src.th then vy = src.th - 1 end
+												local srcRow = (src.ry + vy) * src.w
+												local kx = src.tw / grp.cellW
+												for px = runA, runB do
+													local u = math.floor(((x0 + px) - cellX0) * kx)
+													if u >= src.tw then u = src.tw - 1 end
+													local so = (srcRow + src.rx + u) * 4
+													local a = buffer.readu8(src.buf, so + 3)
+													local dO = rowOff + px * 4
+													-- Composite OVER the floor texel already written
+													-- into this span, so a tile's transparent margin
+													-- (cliff edges, corners, side blocks) reveals the
+													-- sector's own floor rather than punching a hole.
+													-- The two extremes are the overwhelmingly common
+													-- cases and both stay a single read/write.
+													if a == 255 then
+														buffer.writeu32(buf, dO, buffer.readu32(src.buf, so))
+													elseif a > 0 then
+														local ia = 255 - a
+														buffer.writeu8(buf, dO,
+															(buffer.readu8(src.buf, so) * a + buffer.readu8(buf, dO) * ia) // 255)
+														buffer.writeu8(buf, dO + 1,
+															(buffer.readu8(src.buf, so + 1) * a + buffer.readu8(buf, dO + 1) * ia) // 255)
+														buffer.writeu8(buf, dO + 2,
+															(buffer.readu8(src.buf, so + 2) * a + buffer.readu8(buf, dO + 2) * ia) // 255)
+													end
+													-- a == 0: leave the floor pixel entirely alone.
+												end
+											end
+										end
+									end
+								end
+							end
 						end
 					end
 				end

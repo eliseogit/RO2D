@@ -1,0 +1,129 @@
+-- Tilesets: named registry of tile ATLASES — one image holding a grid of tiles,
+-- each addressed by a named key. Backs the level editor's Surface Paint mode
+-- (SectorTilePalette), where a creator paints individual floor cells instead of
+-- giving a whole sector one repeating floorTex.
+--
+-- KEY INDIRECTION (matches Sprites.luau/Sounds.luau, NOT Textures.luau):
+-- a painted cell stores the tileset key AND the tile key —
+-- { set = "interior", tile = "carpet_c" } — never an asset id and never a
+-- column/row pair. Two reasons, both learned from the existing registries:
+--   1. Textures.luau writes entry.asset straight into the field (see its own
+--      header note on that asymmetry). That works for a whole-surface texture
+--      because the id IS the identity. A tile's identity is "which cell of
+--      which atlas", which no single string can carry.
+--   2. Storing col/row instead of a name would freeze the atlas layout: moving
+--      "carpet_c" one cell to the right while reorganising the sheet would
+--      silently repaint every map that used it. A name survives re-layout;
+--      coordinates do not.
+--
+-- FIELDS (per tileset):
+--   name    (string)  display name shown in the palette
+--   image   (string)  rbxassetid:// of the atlas. May be absent or a
+--                     "YOUR_..._HERE" placeholder — see PLACEHOLDERS below
+--   imageW  (number)  atlas width in pixels
+--   imageH  (number)  atlas height in pixels
+--   tileW   (number)  tile width in the ATLAS IMAGE, px (optional, default 16)
+--   tileH   (number)  tile height in the ATLAS IMAGE, px (optional, default 16)
+--   cellW   (number)  world px one painted cell covers (optional, default tileW)
+--   cellH   (number)  world px one painted cell covers (optional, default tileH)
+--
+-- BLURRY TILES IN FIRST PERSON — why cellW/cellH exist:
+-- Roblox exposes no texture-filtering control on any 3-D surface (MeshPart,
+-- SurfaceAppearance, Texture and Decal all lack ResampleMode; it exists only on
+-- GUI ImageLabel/ImageButton, which is why the top-down view is crisp). A 16px
+-- tile magnified across 4 studs is bilinear-filtered into mush, and there is no
+-- switch to turn that off.
+--
+-- The remedy is to re-export the atlas UPSCALED with NEAREST-NEIGHBOUR — 4x is
+-- a good start — so magnification has far less to smear. Then set tileW/tileH
+-- to the new source tile size and pin cellW/cellH to the world size you had:
+--
+--   16px art at 1x:  imageW = 256,  imageH = 160,  tileW = 16,  (cellW defaults to 16)
+--   same art at 4x:  imageW = 1024, imageH = 640,  tileW = 64,  cellW = 16, cellH = 16
+--
+-- Nothing else changes: the tile grid, every tile key, every normalized UV and
+-- every already-painted cell's world footprint stay identical. Without cellW,
+-- bumping tileW to 64 would quadruple each painted cell's size in the world and
+-- shift every map you had already painted.
+--   tiles   (table)   [tileKey] = { col, row, name?, category? }
+--                     col/row are 0-BASED grid coordinates into the atlas
+--
+-- Columns/rows are NOT stored — Core/Tileset.luau derives them from
+-- imageW/tileW and imageH/tileH. One less field that can disagree with itself,
+-- and one less thing to update when an atlas is re-exported at a new size.
+--
+-- Tile size is per-TILESET, not global: a 16px floor set and a 32px rug set can
+-- coexist in one map. 16 is the default because it matches the engine's
+-- TILE_PX / SectorEditOverlay.BASE_GRID everywhere else.
+--
+-- PLACEHOLDERS: an entry with a missing or "YOUR_..._HERE" image is legal and
+-- paintable — Tileset.IsPlaceholder reports it and the renderers substitute a
+-- generated checker, so level layout can be blocked out before any finished
+-- artwork exists. Same "template entry" convention Sprites.luau already uses.
+--
+-- OPTIONAL METADATA: `name` and `category` on a tile are presentation only
+-- (palette label and grouping); nothing in the engine reads them. Rotation and
+-- flipping are NOT declared here — they are per-CELL paint state, since the
+-- same tile is routinely placed at several orientations.
+
+local Tilesets = {}
+
+-- Grass_Tiles_1 — the first real atlas. A 16x10 grid, 160 cells. `autoGrid`
+-- makes every one of them paintable as "r<row>c<col>" (r0c0 .. r9c15) without
+-- hand-authoring 160 entries.
+--
+-- Sourced from a 256x160 sheet of 16px tiles, re-exported 4x with NEAREST-
+-- NEIGHBOUR to 1024x640 (each source pixel became an exact 4x4 block — the art
+-- is bit-identical, there is just more of it). This is the fix for blurry tiles
+-- in first person: see the cellW/cellH note in the header. 4x is the ceiling,
+-- not a starting point — Roblox caps uploaded images at 1024x1024, and 256x4 is
+-- exactly 1024, so an 8x export would be downscaled on upload and gain nothing.
+--
+-- tileW/tileH are the 4x SOURCE tile size; cellW/cellH pin the WORLD cell back
+-- to 16, so nothing already painted moved.
+--
+-- Name the cells you actually use as you go, by adding them to `tiles` below:
+-- an explicit entry overrides the auto key for that cell and sorts to the TOP
+-- of the palette. A painted cell stores whichever key it was painted with, so
+-- adding an alias does NOT retro-rename existing paint — and RENAMING or
+-- removing a key that maps already-painted cells will orphan them (they render
+-- magenta in the editor and are skipped in 3-D). Add aliases freely; change
+-- them before you have painted much.
+Tilesets["grass_1"] = {
+	name     = "Grass Tiles 1",
+	image    = "rbxassetid://133275643882597",  -- Grass_Tiles_1@4x
+	imageW   = 1024,
+	imageH   = 640,
+	tileW    = 64,   -- atlas px per tile (4x source)
+	tileH    = 64,
+	cellW    = 16,   -- WORLD px per painted cell — unchanged by the upscale
+	cellH    = 16,
+	autoGrid = true,
+	tiles    = {
+		-- e.g. grass_plain = { col = 0, row = 0, name = "Plain Grass" },
+	},
+}
+
+-- Starter placeholder set: a 8x8 grid of 16px tiles. Every key here is real
+-- and paintable today (rendering falls back to the checker until `image` is
+-- pointed at finished art), so the editor is usable before any atlas is drawn.
+Tilesets["interior"] = {
+	name   = "Interior",
+	image  = "rbxassetid://YOUR_INTERIOR_ATLAS_HERE",
+	imageW = 128,
+	imageH = 128,
+	tileW  = 16,
+	tileH  = 16,
+	tiles  = {
+		floor_plain  = { col = 0, row = 0, name = "Plain Floor",   category = "floor" },
+		floor_tiled  = { col = 1, row = 0, name = "Tiled Floor",   category = "floor" },
+		carpet_c     = { col = 2, row = 0, name = "Carpet Center", category = "carpet" },
+		carpet_edge  = { col = 3, row = 0, name = "Carpet Edge",   category = "carpet" },
+		carpet_inner = { col = 4, row = 0, name = "Carpet Corner", category = "carpet" },
+		wood_h       = { col = 0, row = 1, name = "Wood Boards H", category = "wood" },
+		wood_v       = { col = 1, row = 1, name = "Wood Boards V", category = "wood" },
+		stone_rough  = { col = 2, row = 1, name = "Rough Stone",   category = "stone" },
+	},
+}
+
+return Tilesets

@@ -38,6 +38,7 @@
 -- the reconstructed point tables; SectorMapBuilder's makeSidedef reads them
 -- off the edge). World px units, consumed by SectorMeshBuilder's wall UV math.
 local SectorMapBuilder = require(script.Parent.SectorMapBuilder)
+local Tileset          = require(script.Parent.Tileset)
 
 local SectorDocument = {}
 SectorDocument.__index = SectorDocument
@@ -92,6 +93,14 @@ function SectorDocument.new(name: string)
 		_exits          = {}, _exitOrder          = {},
 		_decals         = {}, _decalOrder         = {},
 		_sounds         = {}, _soundOrder         = {},
+
+		-- Painted surface tiles, sparse, one bucket per LAYER. The two flat
+		-- layers are keyed "<sectorId>:<cx>:<cy>"; walls are keyed by their own
+		-- (sectorId, holeIndex, edgePos, part, cu, cv) address. Both are keyed
+		-- for O(1) paint/erase/query and emitted as SORTED ARRAYS by
+		-- Compile/Serialize (see the Surface tiles section below for why the two
+		-- shapes differ).
+		_surfaceTiles = { floor = {}, ceiling = {}, wall = {} },
 
 		_spawnX = nil, _spawnY = nil, _spawnAngle = nil,
 		_music = nil,  -- Config/Sounds.luau KEY for the map's ambient music bed
@@ -165,6 +174,13 @@ end
 -- neighbor sector is NOT auto-split, producing a real T-junction —
 -- SectorMapBuilder/SectorMap already degrade on that gracefully (warn, not
 -- crash), so this is a known v1 gap, not a correctness bug.
+--
+-- PAINTED WALL CELLS RIDE ALONG. A wall tile is addressed by edgePos, so
+-- inserting a vertex renumbers the walls out from under any art painted past
+-- the split — silently relocating it onto a DIFFERENT wall, with nothing to
+-- indicate it happened. _renumberWallTilesForSplit below carries them across in
+-- the same call, which is why wall tiles and this renumbering had to land
+-- together rather than one after the other.
 function SectorDocument:SplitEdge(sectorId: number, edgePos: number, x: number, y: number, holeIndex: number?): number
 	local sec = self._sectors[sectorId]
 	assert(sec, "SplitEdge: unknown sector " .. tostring(sectorId))
@@ -172,6 +188,16 @@ function SectorDocument:SplitEdge(sectorId: number, edgePos: number, x: number, 
 	assert(loop, "SplitEdge: unknown hole " .. tostring(holeIndex) .. " on sector " .. tostring(sectorId))
 	local n = #loop
 	assert(edgePos >= 1 and edgePos <= n, "SplitEdge: edgePos out of range")
+
+	-- Measured BEFORE the insert, against the same rounded coordinates the new
+	-- vertex will actually get (roundPx below) — so the split distance the cells
+	-- are redistributed against is the one the renderer will see, not the raw
+	-- click position.
+	do
+		local v1 = self._vertices[loop[edgePos]]
+		local sx, sy = roundPx(x) - v1.x, roundPx(y) - v1.y
+		self:_renumberWallTilesForSplit(sectorId, holeIndex, edgePos, math.sqrt(sx * sx + sy * sy))
+	end
 
 	for _, refs in pairs(self._vertexRefs) do
 		for _, ref in ipairs(refs) do
@@ -532,6 +558,451 @@ function SectorDocument:SetSound(id: number, fields) setFlat(self._sounds, id, f
 function SectorDocument:RemoveSound(id: number) removeFlat(self._sounds, self._soundOrder, id) end
 
 -- ============================================================
+-- Surface tiles: sparse per-cell painted art layered OVER a sector's own
+-- floorTex. Not a flat entity — deliberately the one storage shape in this
+-- file that is neither id-keyed nor order-tracked.
+--
+-- WHY NO DOCUMENT ID: a cell is fully identified by (sectorId, cx, cy). The
+-- `id`/`_docId` machinery every other entity carries exists so editor picking
+-- can re-select a specific record after a rebuild; a painted cell is selected
+-- by pointing at a coordinate, so an id would be dead weight on every one of
+-- what may be thousands of records.
+--
+-- WHY TWO SHAPES: keyed internally so paint/erase/query during a brush stroke
+-- are O(1) (a stroke touches a cell repeatedly as the mouse moves within it),
+-- but emitted as a SORTED ARRAY by Compile/Serialize. pairs() order over a
+-- hash table is not stable, and an unstable order would make Serialize()
+-- output churn between runs — the round-trip suite depends on determinism, and
+-- so does anyone diffing an exported map.
+--
+-- WHY GLOBAL CELL COORDINATES: cx/cy are floor(worldX / tileW), NOT relative
+-- to the sector. A sector-local origin would have to move when the sector is
+-- reshaped, silently shifting every painted cell inside it. Global cells stay
+-- put when geometry moves, which is what makes the "warn, don't delete"
+-- orphan policy possible at all (see ValidateTiles).
+--
+-- Two records may legitimately share (cx, cy) with different sectorId — a cell
+-- straddling a sector boundary is painted independently on each side, and each
+-- renders clipped to its own sector.
+--
+-- THREE LAYERS, TWO ADDRESSING SCHEMES:
+--   floor / ceiling  "flat" layers, addressed by (sectorId, cx, cy) exactly as
+--                    above. Identical in every respect but which z the renderer
+--                    stamps them at, which is why one implementation is
+--                    parameterized over the layer name rather than copied.
+--   wall             addressed by (sectorId, holeIndex, edgePos, part, cu, cv)
+--                    — see the wall section below for what each part means and
+--                    why a wall CANNOT reuse the global-cell scheme.
+-- ============================================================
+
+local FLAT_LAYERS = { floor = true, ceiling = true }
+
+local function assertFlatLayer(layer: string)
+	assert(FLAT_LAYERS[layer], "SectorDocument: unknown flat tile layer " .. tostring(layer))
+end
+
+local function flatTileKey(sectorId: number, cx: number, cy: number): string
+	return sectorId .. ":" .. cx .. ":" .. cy
+end
+
+-- Orientation normalization, shared by every layer's single write point.
+--
+-- Defaults are OMITTED rather than stored as 0/false so storage, Compile and
+-- Serialize can never disagree about what an unrotated tile looks like. Keeps
+-- exported maps compact: the overwhelming majority of painted cells are plain.
+local function applyOrientation(rec, def)
+	local rot = (def.rot or 0) % 360
+	if rot ~= 0 then rec.rot = rot end
+	if def.flipX then rec.flipX = true end
+	if def.flipY then rec.flipY = true end
+	return rec
+end
+
+-- layer: "floor" | "ceiling".
+-- def:   { set, tile, rot?, flipX?, flipY? }
+--   set   Config/Tilesets.luau KEY (not an asset id — see that file's header
+--         on why a tile stores a name and never a column/row or an id)
+--   tile  key into that tileset's `tiles` table
+--   rot   degrees clockwise; stored only when it is a non-zero quarter turn
+--   flipX/flipY  stored only when true
+--
+-- Repainting the same cell overwrites in place, matching how a brush behaves.
+-- Cell indices are floored for the same reason vertex coordinates are rounded
+-- (see roundPx) — the paint path derives them from a float mouse position, and
+-- a fractional cell index would produce a key no lookup could ever match.
+function SectorDocument:PaintSurfaceTile(layer: string, sectorId: number, cx: number, cy: number, def)
+	assertFlatLayer(layer)
+	cx, cy = math.floor(cx), math.floor(cy)
+	local rec = applyOrientation({
+		sectorId = sectorId, cx = cx, cy = cy,
+		set = def.set, tile = def.tile,
+	}, def)
+	self._surfaceTiles[layer][flatTileKey(sectorId, cx, cy)] = rec
+	return rec
+end
+
+-- No-op when the cell was never painted, so an erase brush can sweep freely.
+-- Returns true when something was actually removed (the palette uses this to
+-- skip a pointless recompile for a stroke that erased nothing).
+function SectorDocument:EraseSurfaceTile(layer: string, sectorId: number, cx: number, cy: number): boolean
+	assertFlatLayer(layer)
+	local key = flatTileKey(sectorId, math.floor(cx), math.floor(cy))
+	local had = self._surfaceTiles[layer][key] ~= nil
+	self._surfaceTiles[layer][key] = nil
+	return had
+end
+
+function SectorDocument:GetSurfaceTile(layer: string, sectorId: number, cx: number, cy: number)
+	assertFlatLayer(layer)
+	return self._surfaceTiles[layer][flatTileKey(sectorId, math.floor(cx), math.floor(cy))]
+end
+
+-- Sorted by (sectorId, cy, cx) — row-major within each sector, which is both
+-- deterministic and the order a renderer wants to walk. Returns fresh clones,
+-- so a caller iterating this list can't accidentally mutate stored records.
+function SectorDocument:SurfaceTiles(layer: string)
+	assertFlatLayer(layer)
+	local list = {}
+	for _, rec in pairs(self._surfaceTiles[layer]) do
+		list[#list + 1] = table.clone(rec)
+	end
+	table.sort(list, function(a, b)
+		if a.sectorId ~= b.sectorId then return a.sectorId < b.sectorId end
+		if a.cy ~= b.cy then return a.cy < b.cy end
+		return a.cx < b.cx
+	end)
+	return list
+end
+
+function SectorDocument:HasSurfaceTiles(layer: string): boolean
+	assertFlatLayer(layer)
+	return next(self._surfaceTiles[layer]) ~= nil
+end
+
+-- Named per-layer wrappers. Thin on purpose: the floor five are the original
+-- public surface (every existing call site, test and world file uses them) and
+-- must keep behaving identically, and a named pair per layer reads better at
+-- the call sites than threading a string literal through everything.
+function SectorDocument:PaintFloorTile(sectorId: number, cx: number, cy: number, def)
+	return self:PaintSurfaceTile("floor", sectorId, cx, cy, def)
+end
+function SectorDocument:EraseFloorTile(sectorId: number, cx: number, cy: number): boolean
+	return self:EraseSurfaceTile("floor", sectorId, cx, cy)
+end
+function SectorDocument:GetFloorTile(sectorId: number, cx: number, cy: number)
+	return self:GetSurfaceTile("floor", sectorId, cx, cy)
+end
+function SectorDocument:FloorTiles()
+	return self:SurfaceTiles("floor")
+end
+function SectorDocument:HasFloorTiles(): boolean
+	return self:HasSurfaceTiles("floor")
+end
+
+function SectorDocument:PaintCeilingTile(sectorId: number, cx: number, cy: number, def)
+	return self:PaintSurfaceTile("ceiling", sectorId, cx, cy, def)
+end
+function SectorDocument:EraseCeilingTile(sectorId: number, cx: number, cy: number): boolean
+	return self:EraseSurfaceTile("ceiling", sectorId, cx, cy)
+end
+function SectorDocument:GetCeilingTile(sectorId: number, cx: number, cy: number)
+	return self:GetSurfaceTile("ceiling", sectorId, cx, cy)
+end
+function SectorDocument:CeilingTiles()
+	return self:SurfaceTiles("ceiling")
+end
+function SectorDocument:HasCeilingTiles(): boolean
+	return self:HasSurfaceTiles("ceiling")
+end
+
+-- ---- Wall tiles ----
+--
+-- WHY WALLS CANNOT REUSE THE GLOBAL-CELL SCHEME: a floor cell is a square of
+-- the map plane, so a global (cx, cy) derived from world coordinates addresses
+-- it unambiguously. A wall has no map-plane area at all — two walls can occupy
+-- the exact same (x, y) at different heights, and a single wall runs at an
+-- arbitrary angle. So a wall cell is addressed in the wall's OWN (u, v) frame:
+--
+--   sectorId   which sector's loop the edge belongs to. Front and back of a
+--              shared boundary are SEPARATE surfaces: painting the same
+--              physical wall from both rooms produces two records, told apart
+--              by which sector's edge addresses it.
+--   holeIndex  nil for the outer loop, else which hole loop (pillars).
+--   edgePos    1-based index into that loop; the edge runs
+--              loop[edgePos] -> loop[edgePos + 1 wrapping]. Same addressing
+--              SetEdgeTexture/NearestEdge/SplitEdge already share.
+--   part       "mid" | "lower" | "upper" — which of the three quad kinds
+--              SectorGeometry.Build emits for a linedef. A one-sided line
+--              yields one `mid` spanning floor..ceiling; a two-sided line
+--              yields a `lower` step where the floors differ and an `upper`
+--              where the ceilings differ. The portal opening between them is
+--              not a surface and is not paintable.
+--   cu         cell index ALONG the edge from vertex loop[edgePos], stepping
+--              by the tileset's cellW. Arc length, so any wall angle works —
+--              the same quantity SectorEditPicking2D.EdgeProjection computes.
+--   cv         cell index UPWARD from this sector's own floorZ, stepping by
+--              cellH. Pegged to floorZ rather than to the quad's own z0 so the
+--              origin is a property of the sector you painted from and does not
+--              move when the NEIGHBOUR's floor or ceiling is edited.
+local WALL_PARTS = { mid = true, lower = true, upper = true }
+
+local function wallTileKey(sectorId: number, holeIndex: number?, edgePos: number,
+	part: string, cu: number, cv: number): string
+	-- holeIndex nil folds to 0: the outer loop is "hole zero" for keying only.
+	-- The stored record keeps it absent, which is what keeps an exported map's
+	-- ordinary (outer-loop) wall cells compact.
+	return sectorId .. ":" .. (holeIndex or 0) .. ":" .. edgePos .. ":" .. part
+		.. ":" .. cu .. ":" .. cv
+end
+
+function SectorDocument:PaintWallTile(sectorId: number, holeIndex: number?, edgePos: number,
+	part: string, cu: number, cv: number, def)
+	assert(WALL_PARTS[part], "SectorDocument: unknown wall part " .. tostring(part))
+	cu, cv = math.floor(cu), math.floor(cv)
+	local rec = applyOrientation({
+		sectorId = sectorId, holeIndex = holeIndex, edgePos = edgePos,
+		part = part, cu = cu, cv = cv,
+		set = def.set, tile = def.tile,
+	}, def)
+	self._surfaceTiles.wall[wallTileKey(sectorId, holeIndex, edgePos, part, cu, cv)] = rec
+	return rec
+end
+
+function SectorDocument:EraseWallTile(sectorId: number, holeIndex: number?, edgePos: number,
+	part: string, cu: number, cv: number): boolean
+	local key = wallTileKey(sectorId, holeIndex, edgePos, part, math.floor(cu), math.floor(cv))
+	local had = self._surfaceTiles.wall[key] ~= nil
+	self._surfaceTiles.wall[key] = nil
+	return had
+end
+
+function SectorDocument:GetWallTile(sectorId: number, holeIndex: number?, edgePos: number,
+	part: string, cu: number, cv: number)
+	return self._surfaceTiles.wall[wallTileKey(sectorId, holeIndex, edgePos, part,
+		math.floor(cu), math.floor(cv))]
+end
+
+-- Sorted by (sectorId, holeIndex, edgePos, part, cv, cu) — deterministic for
+-- the same reason the flat layers are, with cv before cu so one wall's cells
+-- read bottom-up row by row rather than in scattered columns.
+function SectorDocument:WallTiles()
+	local list = {}
+	for _, rec in pairs(self._surfaceTiles.wall) do
+		list[#list + 1] = table.clone(rec)
+	end
+	table.sort(list, function(a, b)
+		if a.sectorId ~= b.sectorId then return a.sectorId < b.sectorId end
+		local ah, bh = a.holeIndex or 0, b.holeIndex or 0
+		if ah ~= bh then return ah < bh end
+		if a.edgePos ~= b.edgePos then return a.edgePos < b.edgePos end
+		if a.part ~= b.part then return a.part < b.part end
+		if a.cv ~= b.cv then return a.cv < b.cv end
+		return a.cu < b.cu
+	end)
+	return list
+end
+
+function SectorDocument:HasWallTiles(): boolean
+	return next(self._surfaceTiles.wall) ~= nil
+end
+
+-- Carries painted wall cells across a :SplitEdge — the one operation in this
+-- file that can silently DESTROY art rather than merely hide it, which is why
+-- it is called from inside SplitEdge itself rather than left to callers.
+--
+-- Inserting a vertex after `splitPos` does two things to the loop:
+--   1. every edge past the split shifts one position up, so its cells must too;
+--   2. the split edge itself becomes two edges, so its own cells have to be
+--      DIVIDED between them.
+--
+-- (2) is decided by the cell's CENTRE against the split point's arc length,
+-- the same "a cell has exactly one owner" rule floor cells use for sector
+-- ownership. Cells landing on the second half are rebased onto the new edge's
+-- origin. When the split does not fall on a cell boundary that rebasing rounds,
+-- so art can shift by up to half a cell — unavoidable, since the new edge's
+-- cell grid genuinely starts somewhere else, and far better than the
+-- alternative of leaving every cell past the split pointing at the wrong wall.
+--
+-- A cell whose tileset is not in the registry cannot be measured (no cellW), so
+-- it stays put on the first half — the same "skip what can't be resolved rather
+-- than guess" stance the renderers take.
+--
+-- `splitU` is the distance from the edge's first vertex to the new one.
+function SectorDocument:_renumberWallTilesForSplit(sectorId: number, holeIndex: number?,
+	splitPos: number, splitU: number)
+	local store = self._surfaceTiles.wall
+	if next(store) == nil then return end
+	-- Removals happen in-place (legal during pairs), reinserts are DEFERRED:
+	-- adding a key mid-traversal is not.
+	local moved = {}
+	for key, rec in pairs(store) do
+		if rec.sectorId == sectorId and rec.holeIndex == holeIndex then
+			if rec.edgePos > splitPos then
+				store[key] = nil
+				rec.edgePos += 1
+				moved[#moved + 1] = rec
+			elseif rec.edgePos == splitPos then
+				local set = Tileset.Get(rec.set)
+				local cw = set and Tileset.CellSize(set)
+				if cw and (rec.cu + 0.5) * cw > splitU then
+					store[key] = nil
+					rec.edgePos = splitPos + 1
+					rec.cu = math.floor((rec.cu * cw - splitU) / cw + 0.5)
+					moved[#moved + 1] = rec
+				end
+			end
+		end
+	end
+	for _, rec in ipairs(moved) do
+		store[wallTileKey(rec.sectorId, rec.holeIndex, rec.edgePos, rec.part, rec.cu, rec.cv)] = rec
+	end
+end
+
+-- Cells whose CENTER no longer lies inside the sector that owns them (flat
+-- layers), or whose edge has been shortened out from under them / deleted
+-- entirely (walls) — the result of reshaping geometry after painting it.
+-- Returns an array of the offending records, each tagged with the `layer` it
+-- came from. Never mutates anything.
+--
+-- Orphans are reported, never auto-deleted: a vertex drag is a routine,
+-- reversible editor gesture, and this editor has no undo. Silently destroying
+-- art on every drag would make painted rooms effectively uneditable. The
+-- renderers clip orphans away so they are invisible, and pulling the sector
+-- back restores them.
+--
+-- `sectorAt(wx, wy) -> sectorId?` is INJECTED rather than required: the
+-- point-in-sector test lives in SectorEditPicking2D (editor code), and a data
+-- model that reached upward into the editor would invert this file's
+-- dependency direction. `getTileset(setName) -> set?` defaults to the live
+-- registry and is injected only by tests, which use fixture tilesets.
+function SectorDocument:ValidateTiles(sectorAt, getTileset)
+	getTileset = getTileset or Tileset.Get
+	local orphans = {}
+	for layer in pairs(FLAT_LAYERS) do
+		for _, rec in ipairs(self:SurfaceTiles(layer)) do
+			local set = getTileset(rec.set)
+			if set then
+				local wx, wy = Tileset.CellCenter(set, rec.cx, rec.cy)
+				if sectorAt(wx, wy) ~= rec.sectorId then
+					rec.layer = layer
+					orphans[#orphans + 1] = rec
+				end
+			end
+		end
+	end
+	for _, rec in ipairs(self:WallTiles()) do
+		local set = getTileset(rec.set)
+		if set then
+			local sec = self._sectors[rec.sectorId]
+			local loop = sec and (if rec.holeIndex then sec.holes and sec.holes[rec.holeIndex] else sec.loop)
+			if not loop or not loop[rec.edgePos] then
+				rec.layer = "wall"
+				orphans[#orphans + 1] = rec
+			else
+				-- A vertex drag can shorten an edge past art already painted on
+				-- it. The cell's own START must still be on the wall — a cell
+				-- merely overhanging the far end is clipped by the renderer and
+				-- is not an orphan.
+				local n = #loop
+				local v1 = self._vertices[loop[rec.edgePos]]
+				local v2 = self._vertices[loop[rec.edgePos % n + 1]]
+				local cw = Tileset.CellSize(set)
+				local dx, dy = v2.x - v1.x, v2.y - v1.y
+				if rec.cu * cw >= math.sqrt(dx * dx + dy * dy) then
+					rec.layer = "wall"
+					orphans[#orphans + 1] = rec
+				end
+			end
+		end
+	end
+	return orphans
+end
+
+-- The `surfaceTiles` payload, or nil when nothing is painted on any layer. nil
+-- is what keeps this whole feature invisible to existing maps: the key is
+-- omitted entirely, so a map authored before tiles existed compiles and
+-- re-exports byte-identically. An individual EMPTY layer is omitted for the same
+-- reason — adding ceilings and walls must not make a floor-only map re-export
+-- with two new empty tables in it.
+--
+-- `docToCompiledIndex` (Compile only, omitted by Serialize) additionally
+-- resolves each cell's document sectorId to the COMPILED sector index, exactly
+-- as resolveDecalList already does for floor/ceiling decals — and for the same
+-- reason: renderers index map.sectors[] by that compiled number, and nothing
+-- downstream can recover it from a document id. Both fields are kept, not one:
+-- `sectorId` is what the editor addresses cells by, `sectorIndex` is what the
+-- renderers match against, and a cell whose sector was deleted resolves to nil
+-- here and is simply dropped from the compiled map while surviving in the
+-- document (the same "report, don't destroy" stance ValidateTiles takes).
+--
+-- Wall cells need the extra resolution wall DECALS already get (see
+-- resolveDecalList): only this document still knows an edge's vertices, so
+-- Compile resolves each cell's edge to concrete world endpoints and carries the
+-- painting sector's floorZ — the origin cv counts from. `part` alone then tells
+-- SectorMeshBuilder which of the linedef's quads to lay the cell onto.
+local function resolveFlatTileLayer(self, layer, docToCompiledIndex)
+	if not self:HasSurfaceTiles(layer) then return nil end
+	local cells = self:SurfaceTiles(layer)
+	if docToCompiledIndex then
+		local kept = {}
+		for _, rec in ipairs(cells) do
+			local si = docToCompiledIndex[rec.sectorId]
+			if si then
+				rec.sectorIndex = si
+				kept[#kept + 1] = rec
+			end
+		end
+		cells = kept
+	end
+	if #cells == 0 then return nil end
+	return cells
+end
+
+local function resolveWallTiles(self, docToCompiledIndex)
+	if not self:HasWallTiles() then return nil end
+	local cells = self:WallTiles()
+	if not docToCompiledIndex then
+		return cells
+	end
+	local kept = {}
+	for _, rec in ipairs(cells) do
+		local si = docToCompiledIndex[rec.sectorId]
+		local sec = self._sectors[rec.sectorId]
+		local loop = sec and (if rec.holeIndex then sec.holes and sec.holes[rec.holeIndex] else sec.loop)
+		if si and loop and loop[rec.edgePos] then
+			local n = #loop
+			local v1 = self._vertices[loop[rec.edgePos]]
+			local v2 = self._vertices[loop[rec.edgePos % n + 1]]
+			rec.sectorIndex = si
+			rec.x1, rec.y1 = v1.x, v1.y
+			rec.x2, rec.y2 = v2.x, v2.y
+			rec.floorZ = sec.floorZ
+			kept[#kept + 1] = rec
+		end
+	end
+	if #kept == 0 then return nil end
+	return kept
+end
+
+local function surfaceTilesPayload(self, docToCompiledIndex)
+	local out, any = {}, false
+	for _, layer in ipairs({ "floor", "ceiling" }) do
+		local cells = resolveFlatTileLayer(self, layer, docToCompiledIndex)
+		if cells then
+			out[layer] = cells
+			any = true
+		end
+	end
+	local wall = resolveWallTiles(self, docToCompiledIndex)
+	if wall then
+		out.wall = wall
+		any = true
+	end
+	if not any then return nil end
+	return out
+end
+
+-- ============================================================
 -- Spawn + music
 -- ============================================================
 
@@ -675,6 +1146,21 @@ function SectorDocument:Compile(extra)
 		if extra.sounds then
 			for _, def in ipairs(extra.sounds) do self:AddSound(def) end
 		end
+		-- Routed through the Paint* write paths (not copied verbatim) for the
+		-- same reason every other list here goes through its Add*: the write
+		-- path normalizes the record, so a hand-edited world file carrying
+		-- `rot = 0` or `flipX = false` loads to the same canonical shape the
+		-- editor produces, and re-exports identically instead of churning.
+		if extra.surfaceTiles then
+			for _, layer in ipairs({ "floor", "ceiling" }) do
+				for _, t in ipairs(extra.surfaceTiles[layer] or {}) do
+					self:PaintSurfaceTile(layer, t.sectorId, t.cx, t.cy, t)
+				end
+			end
+			for _, t in ipairs(extra.surfaceTiles.wall or {}) do
+				self:PaintWallTile(t.sectorId, t.holeIndex, t.edgePos, t.part, t.cu, t.cv, t)
+			end
+		end
 		if extra.music ~= nil then
 			self:SetMusic(extra.music)
 		end
@@ -718,6 +1204,10 @@ function SectorDocument:Compile(extra)
 	scratchExtra.exits         = resolveFlatList(self._exits, self._exitOrder)
 	scratchExtra.decals        = resolveDecalList(self, self._decalOrder, docToCompiledIndex)
 	scratchExtra.sounds        = resolveFlatList(self._sounds, self._soundOrder)
+	-- Rides SectorMapBuilder:Compile(extra)'s verbatim key merge — no builder,
+	-- validator or SectorMap change is needed for this to reach the renderers
+	-- as map.data.surfaceTiles.
+	scratchExtra.surfaceTiles  = surfaceTilesPayload(self, docToCompiledIndex)
 
 	return scratch:Compile(scratchExtra)
 end
@@ -855,6 +1345,9 @@ function SectorDocument:Serialize(): string
 	if #self._exitOrder > 0 then extra.exits = serializeOrderedList(self._exits, self._exitOrder) end
 	if #self._decalOrder > 0 then extra.decals = serializeOrderedList(self._decals, self._decalOrder) end
 	if #self._soundOrder > 0 then extra.sounds = serializeOrderedList(self._sounds, self._soundOrder) end
+	-- nil (nothing painted) leaves the key off entirely, so every map authored
+	-- before surface tiles existed re-exports byte-identically.
+	extra.surfaceTiles = surfaceTilesPayload(self)
 	if self._music ~= nil then extra.music = self._music end
 
 	-- Captures the compiled result and attaches `_document` before

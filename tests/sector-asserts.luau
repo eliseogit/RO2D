@@ -470,6 +470,1590 @@ end
 check(pitWalls == 4, "geometry: all 4 pit step quads carry the pit's light on the back face")
 
 -- ============================================================
+-- Tileset (surface painting, stage 0): atlas rect/UV resolution and world<->cell
+-- math. Asserted against FIXTURE tilesets declared right here, never against
+-- Config/Tilesets.luau — a test bound to live config reports "an artist added a
+-- tile" as a failure, which is the exact trap the shipped-map magic numbers
+-- fell into (see the shipped-map structural invariants section).
+--
+-- Wrapped in the `run` form: everything below the SectorAcoustics banner is at
+-- the 200-local ceiling, and a function body is a separate compilation unit
+-- with a fresh register frame.
+-- ============================================================
+do
+	local run = function()
+		-- 8x8 grid of 16px tiles in a 128x128 atlas.
+		local SET = {
+			name = "Fixture", image = "rbxassetid://1", imageW = 128, imageH = 128,
+			tiles = {
+				origin = { col = 0, row = 0 },
+				second = { col = 1, row = 0 },
+				lastly = { col = 7, row = 7 },
+			},
+		}
+		-- Non-default tile size, and a non-square atlas: 4 cols x 2 rows.
+		local BIG = {
+			name = "Big", image = "rbxassetid://2", imageW = 128, imageH = 64,
+			tileW = 32, tileH = 32,
+			tiles = { a = { col = 0, row = 0 }, d = { col = 3, row = 1 } },
+		}
+
+		check(Tileset.DEFAULT_TILE_PX == 16, "tileset: default tile size matches the engine's TILE_PX")
+
+		local tw, th = Tileset.TileSize(SET)
+		check(tw == 16 and th == 16, "tileset: an undeclared tile size defaults to 16")
+		local bw, bh = Tileset.TileSize(BIG)
+		check(bw == 32 and bh == 32, "tileset: a declared tile size overrides the default")
+
+		local cols, rows = Tileset.Grid(SET)
+		check(cols == 8 and rows == 8, "tileset: grid is derived from imageW/tileW, not stored")
+		local bc, br = Tileset.Grid(BIG)
+		check(bc == 4 and br == 2, "tileset: a non-square atlas derives independent cols/rows")
+
+		-- PixelRect: exact integers, no inset (the blit depends on this).
+		local px, py, pw, ph = Tileset.PixelRect(SET, "origin")
+		check(px == 0 and py == 0 and pw == 16 and ph == 16, "tileset: PixelRect of the origin tile")
+		px, py = Tileset.PixelRect(SET, "lastly")
+		check(px == 112 and py == 112, "tileset: PixelRect of the far-corner tile")
+		px, py, pw, ph = Tileset.PixelRect(BIG, "d")
+		check(px == 96 and py == 32 and pw == 32 and ph == 32, "tileset: PixelRect honours a 32px tile size")
+		check(Tileset.PixelRect(SET, "nope") == nil, "tileset: an unknown tile key resolves to nil")
+		check(Tileset.PixelRect(SET, nil) == nil, "tileset: a nil tile key resolves to nil")
+
+		-- UVRect: normalized AND inset by half a texel on every side.
+		local uv = Tileset.UVRect(SET, "origin")
+		local halfTexelU = 0.5 / 128
+		check(math.abs(uv[1][1] - halfTexelU) < 1e-9 and math.abs(uv[1][2] - halfTexelU) < 1e-9,
+			"tileset: UVRect insets the top-left corner by half a texel")
+		check(math.abs(uv[3][1] - (16 - 0.5) / 128) < 1e-9,
+			"tileset: UVRect insets the bottom-right corner inward, not outward")
+		-- The inset must shrink the rect, never grow it past the tile boundary —
+		-- this is the whole atlas-bleed defense.
+		local inside = true
+		for _, c in ipairs(Tileset.UVRect(SET, "second")) do
+			if c[1] <= 16 / 128 or c[1] >= 32 / 128 then inside = false end
+			if c[2] <= 0 or c[2] >= 16 / 128 then inside = false end
+		end
+		check(inside, "tileset: every UV corner lies STRICTLY inside its own atlas tile")
+		check(Tileset.UVRect(SET, "nope") == nil, "tileset: UVRect of an unknown key is nil")
+
+		-- Rotation/flip permute the corner list; they must never invent or drop
+		-- a corner, so all 8 orientations are a permutation of the same 4 UVs.
+		local base = Tileset.UVRect(SET, "second")
+		local function sortedKey(corners)
+			local parts = {}
+			for _, c in ipairs(corners) do
+				parts[#parts + 1] = string.format("%.6f,%.6f", c[1], c[2])
+			end
+			table.sort(parts)
+			return table.concat(parts, "|")
+		end
+		local baseKey = sortedKey(base)
+		local permsOk, distinct, seen = true, 0, {}
+		for _, rot in ipairs({ 0, 90, 180, 270 }) do
+			for _, fx in ipairs({ false, true }) do
+				local c = Tileset.UVRect(SET, "second", rot, fx, false)
+				if sortedKey(c) ~= baseKey then permsOk = false end
+				local order = string.format("%.6f,%.6f;%.6f,%.6f", c[1][1], c[1][2], c[2][1], c[2][2])
+				if not seen[order] then seen[order] = true; distinct += 1 end
+			end
+		end
+		check(permsOk, "tileset: all 8 rot/flip orientations are permutations of the same 4 UVs")
+		check(distinct == 8, "tileset: all 8 rot/flip orientations are distinct from each other")
+
+		-- Concrete orientation checks, so a permutation bug that merely reshuffles
+		-- can't pass the set-equality test above.
+		local r0  = Tileset.UVRect(SET, "origin", 0)
+		local r90 = Tileset.UVRect(SET, "origin", 90)
+		check(r90[1][1] == r0[4][1] and r90[1][2] == r0[4][2],
+			"tileset: rotating 90 clockwise puts the tile's bottom-left texel at the quad's top-left")
+		local r360 = Tileset.UVRect(SET, "origin", 360)
+		check(r360[1][1] == r0[1][1] and r360[3][2] == r0[3][2], "tileset: 360 degrees is identity")
+		local r45 = Tileset.UVRect(SET, "origin", 45)
+		check(r45[1][1] == r0[1][1] and r45[2][2] == r0[2][2],
+			"tileset: a non-quarter-turn rotation floors to 0 rather than shearing")
+		local fx = Tileset.UVRect(SET, "origin", 0, true, false)
+		check(fx[1][1] == r0[2][1] and fx[2][1] == r0[1][1], "tileset: flipX mirrors the corner list horizontally")
+		local fy = Tileset.UVRect(SET, "origin", 0, false, true)
+		check(fy[1][2] == r0[4][2] and fy[4][2] == r0[1][2], "tileset: flipY mirrors the corner list vertically")
+
+		-- World <-> cell.
+		local cx, cy = Tileset.WorldToCell(SET, 0, 0)
+		check(cx == 0 and cy == 0, "tileset: the origin lands in cell (0, 0)")
+		cx, cy = Tileset.WorldToCell(SET, 15.9, 16)
+		check(cx == 0 and cy == 1, "tileset: WorldToCell is floor, exclusive at the upper edge")
+		cx, cy = Tileset.WorldToCell(SET, -1, -17)
+		check(cx == -1 and cy == -2, "tileset: negative world coordinates give negative cells, not folded ones")
+		cx, cy = Tileset.WorldToCell(BIG, 100, 40)
+		check(cx == 3 and cy == 1, "tileset: WorldToCell honours a 32px tile size")
+
+		local x0, y0, x1, y1 = Tileset.CellBounds(SET, 2, 3)
+		check(x0 == 32 and y0 == 48 and x1 == 48 and y1 == 64, "tileset: CellBounds returns world px, upper bound exclusive")
+		local ccx, ccy = Tileset.CellCenter(SET, 2, 3)
+		check(ccx == 40 and ccy == 56, "tileset: CellCenter is the middle of the cell, not a corner")
+		-- Round-trip: any point inside a cell must map back to that cell.
+		local roundTrip = true
+		for tx = -3, 5 do
+			for ty = -3, 5 do
+				local mx, my = Tileset.CellCenter(SET, tx, ty)
+				local bx, by = Tileset.WorldToCell(SET, mx, my)
+				if bx ~= tx or by ~= ty then roundTrip = false end
+			end
+		end
+		check(roundTrip, "tileset: CellCenter -> WorldToCell round-trips across negative and positive cells")
+
+		-- TileKeys is sorted (deterministic palette order and test expectations).
+		local keys = Tileset.TileKeys(SET)
+		check(#keys == 3 and keys[1] == "lastly" and keys[2] == "origin" and keys[3] == "second",
+			"tileset: TileKeys is sorted, not pairs() order")
+
+		-- Auto-grid: every atlas cell addressable as r<row>c<col> without
+		-- hand-authoring an entry per tile. Shaped after the real Grass_Tiles_1
+		-- sheet: 256x160 at 16px = a 16x10 grid, 160 cells.
+		local AUTO = { image = "rbxassetid://1", imageW = 256, imageH = 160, autoGrid = true, tiles = {} }
+		local ac, ar = Tileset.Grid(AUTO)
+		check(ac == 16 and ar == 10, "autogrid: a 256x160 sheet at 16px derives a 16x10 grid")
+		check(#Tileset.TileKeys(AUTO) == 160, "autogrid: all 160 cells are addressable")
+		local apx, apy, apw, aph = Tileset.PixelRect(AUTO, "r0c0")
+		check(apx == 0 and apy == 0 and apw == 16 and aph == 16, "autogrid: r0c0 is the top-left cell")
+		apx, apy = Tileset.PixelRect(AUTO, "r9c15")
+		check(apx == 240 and apy == 144, "autogrid: r9c15 is the bottom-right cell")
+		apx, apy = Tileset.PixelRect(AUTO, "r2c5")
+		check(apx == 80 and apy == 32, "autogrid: r<row>c<col> maps row to Y and col to X, not the reverse")
+		check(Tileset.PixelRect(AUTO, "r10c0") == nil, "autogrid: a row past the grid does not resolve")
+		check(Tileset.PixelRect(AUTO, "r0c16") == nil, "autogrid: a column past the grid does not resolve")
+		check(Tileset.PixelRect(AUTO, "nonsense") == nil, "autogrid: a non-matching key does not resolve")
+		check(Tileset.PixelRect(SET, "r0c0") == nil,
+			"autogrid: a set WITHOUT autoGrid does not accept positional keys")
+		-- Reading order, not string order: "r0c2" must precede "r0c10".
+		local akeys = Tileset.TileKeys(AUTO)
+		local i2, i10
+		for i, k in ipairs(akeys) do
+			if k == "r0c2" then i2 = i end
+			if k == "r0c10" then i10 = i end
+		end
+		check(i2 and i10 and i2 < i10, "autogrid: keys sort in reading order, not lexically")
+		check(akeys[1] == "r0c0" and akeys[160] == "r9c15", "autogrid: first and last keys bookend the sheet")
+		-- Named aliases override the auto cell and sort to the front.
+		local MIXED = { image = "rbxassetid://1", imageW = 256, imageH = 160, autoGrid = true,
+			tiles = { grass_plain = { col = 3, row = 1 } } }
+		check(Tileset.TileKeys(MIXED)[1] == "grass_plain",
+			"autogrid: hand-named tiles sort ahead of positional ones")
+		check(#Tileset.TileKeys(MIXED) == 160,
+			"autogrid: an alias for an existing cell does not add a duplicate entry")
+		local mx, my = Tileset.PixelRect(MIXED, "grass_plain")
+		check(mx == 48 and my == 16, "autogrid: a named alias resolves to its own col/row")
+		check(select(1, Tileset.PixelRect(MIXED, "r1c3")) == 48,
+			"autogrid: the aliased cell is still reachable by its positional key")
+		check(Tileset.Validate(AUTO, "Auto"), "autogrid: an autoGrid set with no named tiles validates")
+		check(not Tileset.Validate({ imageW = 32, imageH = 32, tiles = {} }, "Neither"),
+			"autogrid: a set with neither named tiles nor autoGrid still fails validation")
+
+		-- Atlas resolution vs WORLD cell size are independent. Roblox exposes no
+		-- texture filtering on 3-D surfaces, so the remedy for blurry pixel art
+		-- is upscaling the source atlas — which must not move anything already
+		-- painted. A 4x re-export is tileW = 64 with cellW still 16.
+		local ONE_X  = { image = "x", imageW = 256,  imageH = 160, tileW = 16, tileH = 16,
+			autoGrid = true, tiles = {} }
+		local FOUR_X = { image = "x", imageW = 1024, imageH = 640, tileW = 64, tileH = 64,
+			cellW = 16, cellH = 16, autoGrid = true, tiles = {} }
+
+		local g1c, g1r = Tileset.Grid(ONE_X)
+		local g4c, g4r = Tileset.Grid(FOUR_X)
+		check(g1c == g4c and g1r == g4r, "upscale: a 4x atlas exposes the same tile grid")
+		check(#Tileset.TileKeys(ONE_X) == #Tileset.TileKeys(FOUR_X),
+			"upscale: the same cells stay addressable, so painted maps keep resolving")
+
+		-- The world must not move: same cell coords, same world bounds.
+		local ax0, ay0, ax1, ay1 = Tileset.CellBounds(ONE_X, 3, 2)
+		local bx0, by0, bx1, by1 = Tileset.CellBounds(FOUR_X, 3, 2)
+		check(ax0 == bx0 and ay0 == by0 and ax1 == bx1 and ay1 == by1,
+			"upscale: cellW keeps world cell bounds identical at 4x atlas resolution")
+		check(select(1, Tileset.WorldToCell(ONE_X, 40, 40)) == select(1, Tileset.WorldToCell(FOUR_X, 40, 40)),
+			"upscale: a world point still lands in the same cell")
+
+		-- The atlas rect DOES scale — that's the whole point.
+		check(select(1, Tileset.PixelRect(FOUR_X, "r2c3")) == 192
+			and select(3, Tileset.PixelRect(FOUR_X, "r2c3")) == 64,
+			"upscale: the atlas sub-rect scales with tileW, giving 4x the source pixels")
+		-- ...and normalized UVs stay put, so the art lands identically.
+		local u1 = Tileset.UVRect(ONE_X, "r2c3")
+		local u4 = Tileset.UVRect(FOUR_X, "r2c3")
+		local uvClose = true
+		for i = 1, 4 do
+			-- Half-texel inset shrinks proportionally at 4x, so compare loosely.
+			if math.abs(u1[i][1] - u4[i][1]) > 0.003 then uvClose = false end
+			if math.abs(u1[i][2] - u4[i][2]) > 0.003 then uvClose = false end
+		end
+		check(uvClose, "upscale: normalized UVs are equivalent, so the art lands in the same place")
+		check(select(1, Tileset.CellSize(ONE_X)) == 16 and select(1, Tileset.TileSize(FOUR_X)) == 64,
+			"upscale: CellSize and TileSize are genuinely independent")
+		check(select(1, Tileset.CellSize(ONE_X)) == select(1, Tileset.TileSize(ONE_X)),
+			"upscale: CellSize defaults to TileSize, so a 1:1 atlas is unchanged")
+
+		-- Placeholder colour: deterministic (same tile, same colour, in the
+		-- palette AND the overlay AND the raster) and well-spread (blocking out
+		-- a level is pointless if every stand-in tile is the same swatch).
+		local h1, s1, v1 = Tileset.PlaceholderHSV("carpet_c")
+		local h2 = Tileset.PlaceholderHSV("carpet_c")
+		check(h1 == h2, "tileset: PlaceholderHSV is deterministic for a given tile key")
+		check(h1 >= 0 and h1 <= 1 and s1 > 0 and v1 > 0, "tileset: PlaceholderHSV returns sane 0..1 HSV")
+		local hues, distinctHues = {}, 0
+		for _, k in ipairs({ "a", "b", "carpet_c", "wood_v", "stone_rough", "floor_plain" }) do
+			local hh = Tileset.PlaceholderHSV(k)
+			if not hues[hh] then hues[hh] = true; distinctHues += 1 end
+		end
+		check(distinctHues >= 5, "tileset: different tile keys get visibly different placeholder hues")
+
+		-- Placeholder detection.
+		check(Tileset.IsPlaceholder({ image = "rbxassetid://YOUR_ATLAS_HERE" }),
+			"tileset: a YOUR_..._HERE id reads as a placeholder")
+		check(Tileset.IsPlaceholder({}), "tileset: a missing image reads as a placeholder")
+		check(Tileset.IsPlaceholder({ image = "" }), "tileset: an empty image id reads as a placeholder")
+		check(not Tileset.IsPlaceholder(SET), "tileset: a real asset id is not a placeholder")
+
+		-- Validate: structural only, and placeholders are explicitly NOT errors.
+		local ok, errs = Tileset.Validate(SET, "Fixture")
+		check(ok and #errs == 0, "tileset: a well-formed tileset validates clean")
+		ok = Tileset.Validate({ name = "P", imageW = 32, imageH = 32,
+			tiles = { a = { col = 0, row = 0 } } }, "P")
+		check(ok, "tileset: a placeholder image is not a validation error")
+		ok, errs = Tileset.Validate({ imageW = 32, imageH = 32,
+			tiles = { off = { col = 9, row = 0 } } }, "OOR")
+		check(not ok and #errs == 1, "tileset: a tile outside the derived grid fails validation")
+		ok, errs = Tileset.Validate({ imageW = 0, imageH = 32, tiles = {} }, "BadDims")
+		check(not ok and #errs == 1,
+			"tileset: bad atlas dimensions fail once, without cascading per-tile noise")
+		ok = Tileset.Validate({ imageW = 32, imageH = 32, tiles = {} }, "Empty")
+		check(not ok, "tileset: a tileset with no tiles fails validation")
+		ok = Tileset.Validate({ imageW = 8, imageH = 8, tiles = { a = { col = 0, row = 0 } } }, "Tiny")
+		check(not ok, "tileset: an atlas smaller than one tile fails validation")
+	end
+	run()
+end
+
+-- ============================================================
+-- Surface tiles in SectorDocument (surface painting, stage 1): sparse floor
+-- cells must paint/erase/query, normalize away defaults, emit deterministically,
+-- and stay COMPLETELY invisible to a map that has none — the backward-
+-- compatibility guarantee this whole feature rests on.
+-- ============================================================
+do
+	local run = function()
+		local FIX = {
+			imageW = 128, imageH = 128,
+			tiles = { a = { col = 0, row = 0 }, b = { col = 1, row = 0 } },
+		}
+		local getFix = function(name) return name == "fix" and FIX or nil end
+
+		local d = SectorDocument.new("Tiles")
+		local s1 = d:Sector({
+			floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} },
+		})
+
+		check(not d:HasFloorTiles(), "tiles: a fresh document has no painted cells")
+		check(d:GetFloorTile(s1, 0, 0) == nil, "tiles: an unpainted cell queries as nil")
+		check(d:EraseFloorTile(s1, 0, 0) == false, "tiles: erasing an unpainted cell reports no change")
+
+		d:PaintFloorTile(s1, 1, 2, { set = "fix", tile = "a" })
+		local rec = d:GetFloorTile(s1, 1, 2)
+		check(rec ~= nil and rec.set == "fix" and rec.tile == "a", "tiles: a painted cell queries back")
+		check(rec.sectorId == s1 and rec.cx == 1 and rec.cy == 2, "tiles: the record carries its own address")
+		check(d:HasFloorTiles(), "tiles: HasFloorTiles flips once something is painted")
+
+		-- Defaults are normalized AWAY at the single write point.
+		check(rec.rot == nil and rec.flipX == nil and rec.flipY == nil,
+			"tiles: an unrotated, unflipped cell stores no rot/flip fields at all")
+		d:PaintFloorTile(s1, 3, 0, { set = "fix", tile = "a", rot = 0, flipX = false, flipY = false })
+		local plain = d:GetFloorTile(s1, 3, 0)
+		check(plain.rot == nil and plain.flipX == nil and plain.flipY == nil,
+			"tiles: explicitly-default rot/flip are normalized away, not stored as 0/false")
+		d:PaintFloorTile(s1, 4, 0, { set = "fix", tile = "a", rot = 450, flipY = true })
+		local spun = d:GetFloorTile(s1, 4, 0)
+		check(spun.rot == 90, "tiles: rotation is normalized into 0..359")
+		check(spun.flipY == true and spun.flipX == nil, "tiles: only the flip that was set is stored")
+
+		-- Fractional cell indices are floored, like vertex coords are rounded.
+		d:PaintFloorTile(s1, 5.7, 6.2, { set = "fix", tile = "b" })
+		check(d:GetFloorTile(s1, 5, 6) ~= nil, "tiles: a fractional cell index floors to a real cell")
+
+		-- Repaint overwrites in place rather than accumulating.
+		local before = #d:FloorTiles()
+		d:PaintFloorTile(s1, 1, 2, { set = "fix", tile = "b" })
+		check(#d:FloorTiles() == before, "tiles: repainting a cell overwrites instead of duplicating")
+		check(d:GetFloorTile(s1, 1, 2).tile == "b", "tiles: the repaint actually took")
+
+		check(d:EraseFloorTile(s1, 1, 2) == true, "tiles: erasing a painted cell reports the change")
+		check(d:GetFloorTile(s1, 1, 2) == nil, "tiles: an erased cell queries as nil again")
+
+		-- Two sectors may own the same (cx, cy) — a cell straddling a boundary.
+		local s2 = d:Sector({
+			floorZ = 8, ceilZ = 32, floorTex = "f2", wallTex = "w",
+			points = { {64,0}, {128,0}, {128,64}, {64,64} },
+		})
+		d:PaintFloorTile(s1, 9, 9, { set = "fix", tile = "a" })
+		d:PaintFloorTile(s2, 9, 9, { set = "fix", tile = "b" })
+		check(d:GetFloorTile(s1, 9, 9).tile == "a" and d:GetFloorTile(s2, 9, 9).tile == "b",
+			"tiles: two sectors can own the same cell coordinate independently")
+
+		-- Deterministic ordering: sectorId, then cy, then cx (row-major).
+		-- These two cells are the ones that actually PIN the cy-before-cx
+		-- priority: every other cell in this fixture has cx and cy increasing
+		-- together, so row-major and column-major would agree on them and the
+		-- ordering assertion would pass either way (found by mutation testing —
+		-- swapping the comparator's cy/cx priority went undetected until these
+		-- were added).
+		d:PaintFloorTile(s1, 0, 5, { set = "fix", tile = "a" })
+		d:PaintFloorTile(s1, 5, 0, { set = "fix", tile = "a" })
+		local rowMajor = d:FloorTiles()
+		local iLow, iHigh
+		for i, t in ipairs(rowMajor) do
+			if t.sectorId == s1 and t.cx == 5 and t.cy == 0 then iLow = i end
+			if t.sectorId == s1 and t.cx == 0 and t.cy == 5 then iHigh = i end
+		end
+		check(iLow and iHigh and iLow < iHigh,
+			"tiles: ordering is row-major — (5,0) sorts before (0,5), so cy outranks cx")
+
+		local list = d:FloorTiles()
+		local ordered = true
+		for i = 2, #list do
+			local p, q = list[i - 1], list[i]
+			local ok = p.sectorId < q.sectorId
+				or (p.sectorId == q.sectorId and p.cy < q.cy)
+				or (p.sectorId == q.sectorId and p.cy == q.cy and p.cx < q.cx)
+			if not ok then ordered = false end
+		end
+		check(ordered, "tiles: FloorTiles is sorted by (sectorId, cy, cx)")
+		local a1, a2 = d:FloorTiles(), d:FloorTiles()
+		local same = #a1 == #a2
+		for i = 1, #a1 do
+			if a1[i].cx ~= a2[i].cx or a1[i].cy ~= a2[i].cy or a1[i].sectorId ~= a2[i].sectorId then
+				same = false
+			end
+		end
+		check(same, "tiles: FloorTiles order is stable across calls, not pairs() order")
+		-- Returned records are clones — mutating one must not corrupt storage.
+		a1[1].tile = "MUTATED"
+		check(d:GetFloorTile(a1[1].sectorId, a1[1].cx, a1[1].cy).tile ~= "MUTATED",
+			"tiles: FloorTiles hands out clones, not live records")
+
+		-- Compile: present when painted, carrying DOCUMENT sector ids.
+		-- Guarded rather than indexed straight through: if this ever regresses to
+		-- nil, the suite must report ONE failure and keep going, not crash here
+		-- and silently take every later assertion with it.
+		local compiled = d:Compile()
+		local cTiles = compiled.surfaceTiles and compiled.surfaceTiles.floor
+		check(cTiles ~= nil and #cTiles == #d:FloorTiles(),
+			"tiles: Compile carries every painted cell through SectorMapBuilder's verbatim key merge")
+		check(cTiles ~= nil and cTiles[1].sectorId ~= nil and cTiles[1].sectorIndex ~= nil,
+			"tiles: compiled cells carry BOTH the document id (editor) and the compiled index (renderers)")
+		-- The compiled index must be the sector's authored ORDER, which is what
+		-- map.sectors[] is indexed by — the same resolution floor decals get.
+		local s2Cells = 0
+		for _, c in ipairs(cTiles or {}) do
+			if c.sectorId == s2 then
+				s2Cells += 1
+				check(c.sectorIndex == 2, "tiles: a second-authored sector's cells compile to sector index 2")
+			end
+		end
+		check(s2Cells == 1, "tiles: the second sector contributed exactly its one painted cell")
+		check(SectorMap.new(compiled).data.surfaceTiles ~= nil,
+			"tiles: painted cells survive SectorMap.new into map.data")
+
+		-- THE backward-compatibility guarantee: a document with nothing painted
+		-- must be indistinguishable from one that has never heard of tiles.
+		local clean = SectorDocument.new("Clean")
+		clean:Sector({ floorZ = 0, ceilZ = 16, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {32,0}, {32,32}, {0,32} } })
+		check(clean:Compile().surfaceTiles == nil,
+			"tiles: an unpainted document compiles with NO surfaceTiles key at all")
+		check(not string.find(clean:Serialize(), "surfaceTiles", 1, true),
+			"tiles: an unpainted document serializes without mentioning surfaceTiles")
+		for _, m in ipairs({ { "flat", FlatData }, { "step", StepData }, { "gauntlet", GauntletData } }) do
+			check(m[2].surfaceTiles == nil,
+				"tiles: shipped map " .. m[1] .. " compiles with no surfaceTiles key")
+		end
+
+		-- Bulk load through Compile(extra) — the path a re-imported world file
+		-- takes — must normalize identically to interactive painting.
+		local reload = SectorDocument.new("Reload")
+		local rs = reload:Sector({ floorZ = 0, ceilZ = 16, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		reload:Compile({ surfaceTiles = { floor = {
+			{ sectorId = rs, cx = 2, cy = 1, set = "fix", tile = "a", rot = 0, flipX = false },
+			{ sectorId = rs, cx = 0, cy = 0, set = "fix", tile = "b", rot = 270 },
+		} } })
+		check(#reload:FloorTiles() == 2, "tiles: Compile(extra) bulk-loads painted cells")
+		check(reload:GetFloorTile(rs, 2, 1).rot == nil,
+			"tiles: bulk-loaded default rot/flip normalize away, so a re-export doesn't churn")
+		check(reload:GetFloorTile(rs, 0, 0).rot == 270, "tiles: bulk-loaded rotation survives")
+		check(reload:FloorTiles()[1].cx == 0, "tiles: bulk-loaded cells come back in sorted order")
+
+		-- ValidateTiles: orphan detection after the geometry moves out from
+		-- under painted art. Cells are reported, never deleted.
+		local v = SectorDocument.new("Orphan")
+		local vs = v:Sector({ floorZ = 0, ceilZ = 16, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		v:PaintFloorTile(vs, 2, 2, { set = "fix", tile = "a" })  -- center (40,40), inside
+		local sectorAt = function(x, y) return SectorEditPicking2D.SectorAt(v, x, y) end
+		check(#v:ValidateTiles(sectorAt, getFix) == 0, "tiles: a cell inside its sector is not an orphan")
+		-- Shrink the sector so (40,40) falls outside it.
+		local shrunk = v:GetSector(vs)
+		for _, vid in ipairs(shrunk.loop) do
+			local px, py = v:GetVertex(vid)
+			if px == 64 then v:MoveVertex(vid, 32, py) end
+		end
+		local orphans = v:ValidateTiles(sectorAt, getFix)
+		check(#orphans == 1 and orphans[1].cx == 2, "tiles: reshaping a sector reports its stranded cells")
+		check(v:GetFloorTile(vs, 2, 2) ~= nil,
+			"tiles: an orphaned cell is REPORTED, never deleted — the drag stays reversible")
+		check(#v:ValidateTiles(sectorAt, getFix) == 1, "tiles: ValidateTiles does not mutate the document")
+		-- Unknown tileset: skipped rather than reported as an orphan, since its
+		-- cell size is unknowable.
+		v:PaintFloorTile(vs, 0, 0, { set = "missing", tile = "a" })
+		check(#v:ValidateTiles(sectorAt, getFix) == 1,
+			"tiles: a cell in an unknown tileset is skipped, not miscounted as an orphan")
+
+		-- Every layer is validated, and each orphan says which layer it came
+		-- from — a bare list of records would be unactionable, since the same
+		-- (sectorId, cx, cy) can legitimately exist on both flat layers.
+		check(orphans[1].layer == "floor", "tiles: an orphan record names the layer it came from")
+		v:PaintCeilingTile(vs, 2, 2, { set = "fix", tile = "a" })  -- same stranded cell, other layer
+		local both = v:ValidateTiles(sectorAt, getFix)
+		local sawFloor, sawCeiling = false, false
+		for _, o in ipairs(both) do
+			if o.layer == "floor" then sawFloor = true end
+			if o.layer == "ceiling" then sawCeiling = true end
+		end
+		check(#both == 2 and sawFloor and sawCeiling,
+			"tiles: ceiling cells are validated too, and reported separately from the floor's")
+
+		-- Wall cells can't be checked by cell centre — they are orphaned by
+		-- their EDGE going away or shrinking out from under them. The fixture's
+		-- edge 1 was shortened from 64 px to 32 above, so a cell starting at 48
+		-- has nothing left to sit on while one starting at 0 is untouched.
+		v:PaintWallTile(vs, nil, 1, "mid", 0, 0, { set = "fix", tile = "a" })
+		check(#v:ValidateTiles(sectorAt, getFix) == 2,
+			"tiles: a wall cell still within its edge's length is not an orphan")
+		v:PaintWallTile(vs, nil, 1, "mid", 3, 0, { set = "fix", tile = "a" })
+		v:PaintWallTile(vs, nil, 99, "mid", 0, 0, { set = "fix", tile = "a" })
+		local walls = v:ValidateTiles(sectorAt, getFix)
+		local wallOrphans = 0
+		for _, o in ipairs(walls) do
+			if o.layer == "wall" then wallOrphans += 1 end
+		end
+		check(wallOrphans == 2,
+			"tiles: a wall cell past its shortened edge, and one on an edge that no longer exists, both report")
+		check(v:GetWallTile(vs, nil, 1, "mid", 3, 0) ~= nil,
+			"tiles: an orphaned WALL cell is reported, never deleted — same reversible-drag policy")
+	end
+	run()
+end
+
+-- ============================================================
+-- Shared floor shading: the 2-D raster and the 3-D mesh must agree on how
+-- bright a given floor is. They used to disagree — the raster ramped by height
+-- while the mesh applied the sector's `light` alone — so both now resolve
+-- through SectorGeometry.FloorShade against Config/LightingConfig.
+-- ============================================================
+do
+	local run = function()
+		local doc = SectorDocument.new("Shade")
+		doc:Sector({ floorZ = 0,  ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		doc:Sector({ floorZ = 32, ceilZ = 64, floorTex = "f", wallTex = "w",
+			points = { {64,0}, {128,0}, {128,64}, {64,64} }, light = 0.5 })
+		local map = SectorMap.new(doc:Compile())
+
+		-- Defaults reproduce the constants the raster used before this was
+		-- configurable, so a caller that never sets lighting is unchanged.
+		local d = SectorGeometry.FloorShade(map, nil)
+		check(math.abs(d(1) - 0.75) < 1e-9, "shade: with no config the lowest floor gets the legacy 0.75")
+		check(math.abs(d(2) - 1.0 * 0.5) < 1e-9, "shade: the highest floor gets shadeHi, times its own light")
+
+		-- The ramp multiplies the sector's authored light, never replaces it.
+		local cfg = { sectorShading = { shadeLo = 0.5, shadeHi = 1.0, heightRamp = true } }
+		local s = SectorGeometry.FloorShade(map, cfg)
+		check(math.abs(s(1) - 0.5) < 1e-9, "shade: shadeLo is configurable")
+		check(math.abs(s(2) - 0.5) < 1e-9, "shade: a dim high floor and a lit low floor can coincide")
+
+		-- heightRamp = false flattens to the authored light alone.
+		local flat = SectorGeometry.FloorShade(map, { sectorShading = { heightRamp = false } })
+		check(flat(1) == 1 and flat(2) == 0.5, "shade: heightRamp=false yields the sector's light alone")
+
+		-- The mesh opts in separately, because each distinct shade costs a
+		-- MeshPart against the live-EditableMesh budget.
+		local meshOff = SectorGeometry.FloorShade(map, cfg, true)
+		check(meshOff(1) == 1 and meshOff(2) == 0.5,
+			"shade: the mesh ignores the ramp unless meshHeightRamp is set")
+		local onCfg = { sectorShading = { shadeLo = 0.5, shadeHi = 1.0,
+			meshHeightRamp = true, meshShadeSteps = 0 } }
+		local meshOn = SectorGeometry.FloorShade(map, onCfg, true)
+		check(math.abs(meshOn(1) - 0.5) < 1e-9, "shade: meshHeightRamp=true applies the ramp in 3-D")
+
+		-- Quantization collapses near shades onto shared groups — the thing
+		-- that makes the 3-D ramp affordable at all.
+		local qCfg = { sectorShading = { shadeLo = 0.75, shadeHi = 1.0,
+			meshHeightRamp = true, meshShadeSteps = 2 } }
+		local q = SectorGeometry.FloorShade(map, qCfg, true)
+		local qv = q(1)
+		check(math.abs(qv * 2 - math.floor(qv * 2 + 0.5)) < 1e-9,
+			"shade: meshShadeSteps quantizes onto its bucket grid")
+
+		-- A single-height map must not divide by zero on an empty ramp range.
+		local one = SectorDocument.new("Flat1")
+		one:Sector({ floorZ = 8, ceilZ = 24, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {32,0}, {32,32}, {0,32} } })
+		local om = SectorMap.new(one:Compile())
+		local os = SectorGeometry.FloorShade(om, cfg)
+		check(os(1) == os(1) and math.abs(os(1) - 0.5) < 1e-9,
+			"shade: a map with one floor height resolves to shadeLo, not NaN")
+
+		-- Both renderers resolve through the SAME function, so a config change
+		-- moves them together. This is the regression that matters.
+		local both = { sectorShading = { shadeLo = 0.6, shadeHi = 1.0,
+			heightRamp = true, meshHeightRamp = true, meshShadeSteps = 0 } }
+		local raster = SectorGeometry.FloorShade(map, both)
+		local mesh   = SectorGeometry.FloorShade(map, both, true)
+		check(math.abs(raster(1) - mesh(1)) < 1e-9 and math.abs(raster(2) - mesh(2)) < 1e-9,
+			"shade: with both ramps on and no quantization, 2-D and 3-D agree exactly")
+	end
+	run()
+end
+
+-- ============================================================
+-- Cell-to-sector clipping and atlas UVs (surface painting, stage 4): the
+-- first-person path. Two properties carry the whole design:
+--   1. clipped area == the true cell-and-sector intersection (no spill past a
+--      wall, into a hole, or across a concave notch), and
+--   2. every emitted UV lies strictly inside its own atlas tile — which is
+--      what makes an atlas safe when the engine's normal flat UVs are
+--      unbounded planar coordinates that rely on wrapping.
+-- ============================================================
+do
+	local run = function()
+		local SET = {
+			image = "rbxassetid://atlas", imageW = 64, imageH = 64,
+			tiles = { a = { col = 0, row = 0 }, b = { col = 1, row = 0 } },
+		}
+
+		-- 64x64 room with a 16x16 hole at (16,16)-(32,32).
+		local doc = SectorDocument.new("ClipFix")
+		local sid = doc:Sector({
+			floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} },
+			holes = { { {16,16}, {32,16}, {32,32}, {16,32} } },
+		})
+		local map = SectorMap.new(doc:Compile())
+
+		local function area(tris)
+			local a = 0
+			for _, t in ipairs(tris) do
+				a += math.abs((t[3]-t[1])*(t[6]-t[2]) - (t[4]-t[2])*(t[5]-t[1])) / 2
+			end
+			return a
+		end
+
+		-- Fully interior cell: the whole 16x16.
+		check(math.abs(area(SectorGeometry.ClipCellToSector(map, 1, 0, 0, 16, 16)) - 256) < 0.5,
+			"clip: a cell fully inside the sector keeps its whole area")
+		-- Cell entirely inside the HOLE: nothing.
+		check(area(SectorGeometry.ClipCellToSector(map, 1, 16, 16, 32, 32)) < 0.5,
+			"clip: a cell inside a hole contributes no area")
+		-- Cell straddling the hole's left edge: exactly half.
+		check(math.abs(area(SectorGeometry.ClipCellToSector(map, 1, 8, 16, 24, 32)) - 128) < 0.5,
+			"clip: a cell half-covered by a hole keeps exactly half its area")
+		-- Cell straddling the outer wall: exactly half.
+		check(math.abs(area(SectorGeometry.ClipCellToSector(map, 1, 56, 0, 72, 16)) - 128) < 0.5,
+			"clip: a cell straddling the outer boundary is cut at the wall")
+		-- Cell entirely outside: nothing.
+		check(area(SectorGeometry.ClipCellToSector(map, 1, 128, 128, 144, 144)) < 0.5,
+			"clip: a cell outside the sector contributes nothing")
+		-- Every clipped triangle must stay within the cell's own bounds.
+		local inside = true
+		for _, t in ipairs(SectorGeometry.ClipCellToSector(map, 1, 8, 16, 24, 32)) do
+			for _, p in ipairs({ {t[1],t[2]}, {t[3],t[4]}, {t[5],t[6]} }) do
+				if p[1] < 8 - 0.001 or p[1] > 24 + 0.001 or p[2] < 16 - 0.001 or p[2] > 32 + 0.001 then
+					inside = false
+				end
+			end
+		end
+		check(inside, "clip: no clipped triangle escapes its own cell — the atlas-safety precondition")
+
+		-- Tiling the sector cell-by-cell must reconstruct its exact area:
+		-- 64x64 minus the 16x16 hole.
+		local total = 0
+		for cx = 0, 3 do
+			for cy = 0, 3 do
+				total += area(SectorGeometry.ClipCellToSector(map, 1, cx*16, cy*16, cx*16+16, cy*16+16))
+			end
+		end
+		check(math.abs(total - (4096 - 256)) < 1,
+			"clip: cells tile the sector exactly — summed area equals outer minus hole")
+
+		-- A diagonal sector, where the x-clamp band split actually matters: a
+		-- naive clamp cuts the corner and loses area.
+		local dd = SectorDocument.new("ClipDiag")
+		dd:Sector({ floorZ = 0, ceilZ = 16, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {0,64} } })
+		local dmap = SectorMap.new(dd:Compile())
+		local dTotal = 0
+		for cx = 0, 3 do
+			for cy = 0, 3 do
+				dTotal += area(SectorGeometry.ClipCellToSector(dmap, 1, cx*16, cy*16, cx*16+16, cy*16+16))
+			end
+		end
+		check(math.abs(dTotal - 2048) < 4,
+			"clip: cells tile a DIAGONAL sector exactly")
+
+		-- PER-CELL check on a STEEP edge, which is what actually pins the
+		-- y-band split. A summed-area check can't: clamping errors over-count
+		-- one cell and under-count its neighbour, and the total still lands on
+		-- the right number (mutation testing caught exactly that — removing the
+		-- split left every area assertion above still passing).
+		--
+		-- Triangle (0,0)-(64,0)-(64,16): the hypotenuse is x = 4y, so it
+		-- traverses four cells' worth of x inside ONE 16px band. For the cell
+		-- x=16..32, the true intersection is 96 sq px; clamping the band's
+		-- endpoints without splitting cuts the corner and yields 128.
+		local st = SectorDocument.new("ClipSteep")
+		st:Sector({ floorZ = 0, ceilZ = 16, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,16} } })
+		local smap = SectorMap.new(st:Compile())
+		local steepArea = area(SectorGeometry.ClipCellToSector(smap, 1, 16, 0, 32, 16))
+		check(math.abs(steepArea - 96) < 1,
+			"clip: a steep edge crossing a cell mid-band is split, not corner-cut")
+
+		-- Cell bounds must clip the trapezoid's y range, not just its x range —
+		-- a cell strictly inside one tall band must not inherit the band's
+		-- full height.
+		local pl = SectorDocument.new("ClipPlain")
+		pl:Sector({ floorZ = 0, ceilZ = 16, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		local plmap = SectorMap.new(pl:Compile())
+		check(math.abs(area(SectorGeometry.ClipCellToSector(plmap, 1, 16, 16, 32, 32)) - 256) < 0.5,
+			"clip: a cell inside one tall band is cut to the CELL's y range, not the band's")
+
+		-- --- Atlas UVs through the real mesh builder ---
+		local pd = SectorDocument.new("TileMesh")
+		local ps = pd:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		pd:PaintFloorTile(ps, 0, 0, { set = "fixture", tile = "a" })
+		pd:PaintFloorTile(ps, 1, 0, { set = "fixture", tile = "b", rot = 90 })
+		local pmap = SectorMap.new(pd:Compile())
+		-- Inject the fixture tileset: the module resolves names through the
+		-- live registry, which tests must never depend on.
+		local realGet = Tileset.Get
+		Tileset.Get = function(name) return name == "fixture" and SET or nil end
+		local plan = SectorMeshBuilder.BuildPlan(pmap)
+		Tileset.Get = realGet
+
+		local atlasGroup
+		for _, g in ipairs(plan.groups) do
+			if g.tex == SET.image then atlasGroup = g end
+		end
+		check(atlasGroup ~= nil, "tilemesh: painted cells emit into a group keyed on the ATLAS texture")
+		check(atlasGroup and #atlasGroup.tris == 4,
+			"tilemesh: two fully-interior cells emit 2 triangles each into ONE shared group")
+
+		-- Alpha marking drives whether Build() attaches a SurfaceAppearance, and
+		-- that is the ONLY thing making a tile's transparent margin (cliff edges,
+		-- corners) cut out instead of rendering opaque black in 3-D. The Roblox
+		-- half can't run headless; the marking can.
+		check(atlasGroup and atlasGroup.alpha == true,
+			"tilemesh: a painted-tile group is marked as needing alpha")
+		-- The tileset KEY is what Build() looks up in TDFrame/TileSurfaces to
+		-- find the SurfaceAppearance template it must clone (the property is
+		-- Plugin-security, so it can never be written at runtime). Without this
+		-- the lookup has no name and transparent margins render opaque.
+		check(atlasGroup and atlasGroup.tilesetKey == "fixture",
+			"tilemesh: the group carries its tileset key for the surface-template lookup")
+		local opaqueOk = true
+		for _, g in ipairs(plan.groups) do
+			-- Walls and flats must NOT be marked: an alpha surface would change
+			-- their shading for no benefit, and they carry no transparency.
+			if g ~= atlasGroup and g.alpha then opaqueOk = false end
+		end
+		check(opaqueOk, "tilemesh: wall/flat groups are NOT marked for alpha")
+
+		-- THE atlas-safety assertion: every UV inside its tile's rect, inset
+		-- included. Tile "a" is atlas px 0..16 of 64, tile "b" is 16..32.
+		local allInside = true
+		for _, quv in ipairs(atlasGroup and atlasGroup.uvs or {}) do
+			for i = 1, 5, 2 do
+				local u, v = quv[i], quv[i + 1]
+				local inA = u >= 0 and u <= 16/64 and v >= 0 and v <= 16/64
+				local inB = u >= 16/64 and u <= 32/64 and v >= 0 and v <= 16/64
+				if not (inA or inB) then allInside = false end
+			end
+		end
+		check(allInside, "tilemesh: EVERY emitted UV lies inside its own atlas tile — no wrap, no bleed")
+
+		-- Containment alone does not pin the MAPPING — dropping the bilinear v
+		-- term keeps every UV inside the rect while collapsing the tile
+		-- vertically (found by mutation testing). So check that specific cell
+		-- corners carry the specific atlas corners they should.
+		--
+		-- Cell (0,0) is the unrotated tile "a", so world (0,0) must sample the
+		-- tile's top-left UV and world (16,16) its bottom-right. Vertices are in
+		-- world STUDS (map px x SCALE), hence the conversion.
+		-- All FOUR corners, not just two: a mutation that drops only the u term
+		-- or only the v term still maps two opposite corners correctly, so a
+		-- two-corner check passes while the tile is sheared or collapsed.
+		local wantA = Tileset.UVRect(SET, "a")
+		local scale = 0.25  -- SectorWorldBuilder.SCALE
+		local corners = {
+			{ 0,  0,  wantA[1], "top-left" },
+			{ 16, 0,  wantA[2], "top-right" },
+			{ 16, 16, wantA[3], "bottom-right" },
+			{ 0,  16, wantA[4], "bottom-left" },
+		}
+		local seenCorner = {}
+		for ti, tri in ipairs(atlasGroup and atlasGroup.tris or {}) do
+			local quv = atlasGroup.uvs[ti]
+			for c = 1, 3 do
+				local vtx = atlasGroup.verts[tri[c]]
+				local u, v = quv[(c - 1) * 2 + 1], quv[(c - 1) * 2 + 2]
+				for _, want in ipairs(corners) do
+					if math.abs(vtx[1] - want[1] * scale) < 1e-6
+						and math.abs(vtx[3] - want[2] * scale) < 1e-6
+						and math.abs(u - want[3][1]) < 1e-6
+						and math.abs(v - want[3][2]) < 1e-6 then
+						seenCorner[want[4]] = true
+					end
+				end
+			end
+		end
+		local allCorners = true
+		for _, want in ipairs(corners) do
+			if not seenCorner[want[4]] then allCorners = false end
+		end
+		check(allCorners,
+			"tilemesh: all four cell corners sample their matching atlas corners (pins u AND v)")
+
+		-- Painted cells sit just above the sector floor so they win the depth
+		-- test against the base floorTex underneath.
+		local aboveFloor = true
+		for _, vtx in ipairs(atlasGroup and atlasGroup.verts or {}) do
+			-- Y_OFFSET 50 + floorZ 0 * SCALE; must be strictly greater.
+			if vtx[2] <= 50 then aboveFloor = false end
+		end
+		check(aboveFloor, "tilemesh: tile vertices sit above the floor they cover, not coplanar with it")
+
+		-- And strictly inside, i.e. the half-texel inset survives to the mesh.
+		local strict = true
+		for _, quv in ipairs(atlasGroup and atlasGroup.uvs or {}) do
+			for i = 1, 5, 2 do
+				if quv[i] <= 0 or quv[i + 1] <= 0 then strict = false end
+			end
+		end
+		check(strict, "tilemesh: the half-texel inset reaches the mesh, so filtering can't sample a neighbour")
+
+		-- Unresolvable cells are skipped, not fatal.
+		local bad = SectorDocument.new("BadTile")
+		local bs = bad:Sector({ floorZ = 0, ceilZ = 16, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {32,0}, {32,32}, {0,32} } })
+		bad:PaintFloorTile(bs, 0, 0, { set = "nonexistent", tile = "a" })
+		-- Stubbed like the case above: the harness strips Tileset's own
+		-- Config/Tilesets require, so the real Get would fault on a nil
+		-- registry — an artifact of inlining, not the behavior under test.
+		Tileset.Get = function() return nil end
+		local badPlan
+		local okBad = pcall(function()
+			badPlan = SectorMeshBuilder.BuildPlan(SectorMap.new(bad:Compile()))
+		end)
+		Tileset.Get = realGet
+		check(okBad, "tilemesh: a cell referencing an unknown tileset is skipped, not fatal")
+		check(okBad and badPlan ~= nil and badPlan.liveGroups ~= nil,
+			"tilemesh: the rest of the map still builds around an unresolvable cell")
+
+		-- Budget accounting is reported so a map can be checked without Studio.
+		check(plan.liveGroups ~= nil and plan.liveGroups <= SectorMeshBuilder.EDITABLE_BUDGET,
+			"tilemesh: BuildPlan reports its live-group count, within the editable budget")
+	end
+	run()
+end
+
+-- ============================================================
+-- Ceiling tiles (surface painting, stage 6a). The ceiling layer is the floor
+-- layer with exactly two things changed — which z a cell is stamped at, and
+-- which way it faces — so it runs through ONE parameterized implementation
+-- rather than a copy. Most of what is asserted here is therefore that the
+-- layers are genuinely INDEPENDENT storage: a shared-state bug would show up as
+-- one layer's paint appearing on, or being erased by, the other.
+-- ============================================================
+do
+	local run = function()
+		local SET = {
+			image = "rbxassetid://ceilatlas", imageW = 64, imageH = 64,
+			tiles = { a = { col = 0, row = 0 } },
+		}
+		local d = SectorDocument.new("Ceil")
+		local s = d:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", ceilTex = "c", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+
+		check(not d:HasCeilingTiles(), "ceiling: a fresh document has no painted ceiling cells")
+		d:PaintCeilingTile(s, 1, 1, { set = "fixture", tile = "a" })
+		check(d:GetCeilingTile(s, 1, 1) ~= nil, "ceiling: a painted ceiling cell queries back")
+		check(d:GetFloorTile(s, 1, 1) == nil,
+			"ceiling: painting the ceiling leaves the floor cell at the same coordinate untouched")
+		check(d:HasCeilingTiles() and not d:HasFloorTiles(),
+			"ceiling: the two layers report their emptiness independently")
+		d:PaintFloorTile(s, 1, 1, { set = "fixture", tile = "a" })
+		check(d:EraseCeilingTile(s, 1, 1) == true and d:GetFloorTile(s, 1, 1) ~= nil,
+			"ceiling: erasing a ceiling cell does not erase the floor cell beneath it")
+		check(d:EraseCeilingTile(s, 1, 1) == false,
+			"ceiling: erasing an already-empty ceiling cell reports no change")
+
+		-- Normalization is the SHARED write path, so it must behave identically.
+		d:PaintCeilingTile(s, 2, 2, { set = "fixture", tile = "a", rot = 450, flipX = false })
+		check(d:GetCeilingTile(s, 2, 2).rot == 90 and d:GetCeilingTile(s, 2, 2).flipX == nil,
+			"ceiling: rot/flip normalize exactly as they do on floors")
+
+		-- Compile carries both layers, each resolving its own sector index.
+		local compiled = d:Compile()
+		local ct = compiled.surfaceTiles and compiled.surfaceTiles.ceiling
+		check(ct ~= nil and #ct == 1 and ct[1].sectorIndex == 1,
+			"ceiling: compiled ceiling cells carry the compiled sector index renderers key on")
+		check(ct ~= nil and ct[1].rot == 90, "ceiling: rotation survives Compile")
+		check(compiled.surfaceTiles.floor ~= nil and #compiled.surfaceTiles.floor == 1,
+			"ceiling: the floor layer compiles alongside it, unchanged")
+
+		-- An empty layer is OMITTED, not emitted empty — otherwise every
+		-- floor-only map already in the repo would start re-exporting two new
+		-- keys, breaking the byte-identical guarantee stage 1 was built on.
+		local fo = SectorDocument.new("FloorOnly")
+		local fs = fo:Sector({ floorZ = 0, ceilZ = 16, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {32,0}, {32,32}, {0,32} } })
+		fo:PaintFloorTile(fs, 0, 0, { set = "fixture", tile = "a" })
+		local foc = fo:Compile().surfaceTiles
+		check(foc ~= nil and foc.ceiling == nil and foc.wall == nil,
+			"ceiling: layers with nothing painted are omitted from the payload entirely")
+		local foSer = fo:Serialize()
+		check(not string.find(foSer, "ceiling", 1, true) and not string.find(foSer, "wall =", 1, true),
+			"ceiling: a floor-only map never mentions the new layers when it serializes")
+
+		-- Mesh: stamped at ceilZ, facing DOWN, nudged BELOW the ceiling rather
+		-- than above it (above would put the art inside the void, invisible).
+		local map = SectorMap.new(compiled)
+		local realGet = Tileset.Get
+		Tileset.Get = function(n) return n == "fixture" and SET or nil end
+		local plan = SectorMeshBuilder.BuildPlan(map)
+		Tileset.Get = realGet
+
+		local ag
+		for _, g in ipairs(plan.groups) do
+			if g.tex == SET.image then ag = g end
+		end
+		check(ag ~= nil and #ag.tris == 4,
+			"ceiling: floor and ceiling cells of one atlas share ONE mesh group, 2 triangles each")
+		check(ag ~= nil and ag.alpha == true and ag.tilesetKey == "fixture",
+			"ceiling: the shared group still carries its alpha marking and tileset key")
+
+		-- Y_OFFSET 50, SCALE 0.25: floor z=0 -> 50, ceiling z=32 -> 58. Each
+		-- tile must sit just INSIDE the room from its own surface.
+		local down, up, ceilOk, floorOk = 0, 0, true, true
+		for ti, tri in ipairs(ag and ag.tris or {}) do
+			local facingDown = ag.norms[ti][2] < 0
+			if facingDown then down += 1 else up += 1 end
+			for c = 1, 3 do
+				local y = ag.verts[tri[c]][2]
+				if facingDown then
+					if not (y < 58 and y > 57.9) then ceilOk = false end
+				else
+					if not (y > 50 and y < 50.1) then floorOk = false end
+				end
+			end
+		end
+		check(down == 2 and up == 2,
+			"ceiling: ceiling triangles face down (-Y), floor triangles still face up (+Y)")
+		check(ceilOk, "ceiling: ceiling tiles hang just BELOW the ceiling, not above it into the void")
+		check(floorOk, "ceiling: floor tiles are untouched and still sit just above their floor")
+	end
+	run()
+end
+
+-- ============================================================
+-- Wall tiles (surface painting, stage 6b), part 1: addressing and storage.
+--
+-- A wall cell cannot use the global (cx, cy) scheme the flat layers do — a wall
+-- has no map-plane area, two walls can share an (x, y) at different heights,
+-- and a wall runs at an arbitrary angle. So it is addressed in the wall's own
+-- frame, and these assertions pin every component of that address being load-
+-- bearing: change any one and it must be a DIFFERENT cell.
+-- ============================================================
+do
+	local run = function()
+		local d = SectorDocument.new("WallStore")
+		local s = d:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+
+		check(not d:HasWallTiles(), "walltiles: a fresh document has no painted wall cells")
+		check(d:EraseWallTile(s, nil, 1, "mid", 0, 0) == false,
+			"walltiles: erasing an unpainted wall cell reports no change")
+
+		d:PaintWallTile(s, nil, 1, "mid", 2, 1, { set = "fix", tile = "a" })
+		local rec = d:GetWallTile(s, nil, 1, "mid", 2, 1)
+		check(rec ~= nil and rec.set == "fix" and rec.tile == "a", "walltiles: a painted wall cell queries back")
+		check(rec.sectorId == s and rec.edgePos == 1 and rec.part == "mid" and rec.cu == 2 and rec.cv == 1,
+			"walltiles: the record carries its own full address")
+		check(rec.holeIndex == nil, "walltiles: an outer-loop cell stores no holeIndex, keeping exports compact")
+		check(d:HasWallTiles(), "walltiles: HasWallTiles flips once something is painted")
+
+		-- Every component of the address distinguishes cells. Without `part`, a
+		-- stepped portal's floor step and ceiling step would collide on one key.
+		d:PaintWallTile(s, nil, 1, "lower", 2, 1, { set = "fix", tile = "b" })
+		d:PaintWallTile(s, nil, 1, "upper", 2, 1, { set = "fix", tile = "c" })
+		d:PaintWallTile(s, nil, 2, "mid",   2, 1, { set = "fix", tile = "d" })
+		d:PaintWallTile(s, 1,   1, "mid",   2, 1, { set = "fix", tile = "e" })
+		d:PaintWallTile(s, nil, 1, "mid",   3, 1, { set = "fix", tile = "f" })
+		d:PaintWallTile(s, nil, 1, "mid",   2, 2, { set = "fix", tile = "g" })
+		check(#d:WallTiles() == 7, "walltiles: part, edgePos, holeIndex, cu and cv each address a DISTINCT cell")
+		check(d:GetWallTile(s, nil, 1, "mid", 2, 1).tile == "a",
+			"walltiles: the original cell is untouched by its six near-neighbours")
+		check(d:GetWallTile(s, 1, 1, "mid", 2, 1).tile == "e",
+			"walltiles: a hole loop's edge is addressed separately from the outer loop's")
+
+		-- Repaint overwrites; defaults normalize; fractional indices floor.
+		local before = #d:WallTiles()
+		d:PaintWallTile(s, nil, 1, "mid", 2, 1, { set = "fix", tile = "z", rot = 0, flipY = false })
+		check(#d:WallTiles() == before and d:GetWallTile(s, nil, 1, "mid", 2, 1).tile == "z",
+			"walltiles: repainting a wall cell overwrites in place")
+		check(d:GetWallTile(s, nil, 1, "mid", 2, 1).rot == nil,
+			"walltiles: explicitly-default rot/flip normalize away, same as every other layer")
+		d:PaintWallTile(s, nil, 3, "mid", 1.8, 0.4, { set = "fix", tile = "a" })
+		check(d:GetWallTile(s, nil, 3, "mid", 1, 0) ~= nil,
+			"walltiles: fractional cu/cv floor to a real cell")
+
+		check(d:EraseWallTile(s, nil, 1, "lower", 2, 1) == true,
+			"walltiles: erasing a painted wall cell reports the change")
+		check(d:GetWallTile(s, nil, 1, "lower", 2, 1) == nil,
+			"walltiles: an erased wall cell queries as nil again")
+		check(d:GetWallTile(s, nil, 1, "upper", 2, 1) ~= nil,
+			"walltiles: erasing one part leaves the other parts of the same edge alone")
+
+		local okPart = pcall(function()
+			d:PaintWallTile(s, nil, 1, "sideways", 0, 0, { set = "fix", tile = "a" })
+		end)
+		check(not okPart, "walltiles: an unknown part is rejected loudly, not stored as a dead address")
+
+		-- Deterministic ordering, so exports diff cleanly and the round-trip
+		-- suite has something stable to compare.
+		local list = d:WallTiles()
+		local ordered = true
+		for i = 2, #list do
+			local p, q = list[i - 1], list[i]
+			local ph, qh = p.holeIndex or 0, q.holeIndex or 0
+			local ok = p.sectorId < q.sectorId
+				or (p.sectorId == q.sectorId and ph < qh)
+				or (p.sectorId == q.sectorId and ph == qh and p.edgePos < q.edgePos)
+				or (p.sectorId == q.sectorId and ph == qh and p.edgePos == q.edgePos and p.part < q.part)
+				or (p.sectorId == q.sectorId and ph == qh and p.edgePos == q.edgePos and p.part == q.part
+					and p.cv < q.cv)
+				or (p.sectorId == q.sectorId and ph == qh and p.edgePos == q.edgePos and p.part == q.part
+					and p.cv == q.cv and p.cu < q.cu)
+			if not ok then ordered = false end
+		end
+		check(ordered, "walltiles: WallTiles is sorted by (sectorId, holeIndex, edgePos, part, cv, cu)")
+		list[1].tile = "MUTATED"
+		local probe = d:GetWallTile(list[1].sectorId, list[1].holeIndex, list[1].edgePos,
+			list[1].part, list[1].cu, list[1].cv)
+		check(probe ~= nil and probe.tile ~= "MUTATED", "walltiles: WallTiles hands out clones, not live records")
+	end
+	run()
+end
+
+-- ============================================================
+-- Wall tiles, part 2: compiled geometry and mesh emission.
+--
+-- Fixture: A is an ALCOVE (floor raised to 8, ceiling dropped to 24) opening
+-- east into the big room B. Both step faces of the shared boundary therefore
+-- look into B and neither is visible from A — which is exactly what makes
+-- "painted from the side that cannot see it" a testable case rather than a
+-- hypothetical.
+-- ============================================================
+do
+	local run = function()
+		local SET = {
+			image = "rbxassetid://wallatlas", imageW = 64, imageH = 64,
+			tiles = { a = { col = 0, row = 0 }, b = { col = 1, row = 0 } },
+		}
+		local doc = SectorDocument.new("WallMesh")
+		local A = doc:Sector({ floorZ = 8, ceilZ = 24, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		local B = doc:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {64,0}, {128,0}, {128,64}, {64,64} } })
+
+		-- --- The document-side resolution wall painting depends on ---
+		check(SectorEditPicking2D.NeighborAcrossEdge(doc, A, nil, 2) == B,
+			"walledge: the sector across a shared boundary resolves from the live document")
+		check(SectorEditPicking2D.NeighborAcrossEdge(doc, B, nil, 4) == A,
+			"walledge: the same boundary resolves symmetrically from the other side")
+		check(SectorEditPicking2D.NeighborAcrossEdge(doc, A, nil, 1) == nil,
+			"walledge: a solid outer wall has no neighbour")
+		local hi, ep = SectorEditPicking2D.NearestEdgeOfSector(doc, A, 64, 32, 12)
+		check(hi == nil and ep == 2, "walledge: NearestEdgeOfSector answers for the sector it was asked about")
+		local hi2, ep2 = SectorEditPicking2D.NearestEdgeOfSector(doc, B, 64, 32, 12)
+		check(hi2 == nil and ep2 == 4,
+			"walledge: the SAME point resolves to the other sector's own edge when asked about that sector")
+		check(SectorEditPicking2D.NearestEdgeOfSector(doc, A, 400, 400, 12) == nil,
+			"walledge: nothing within tolerance resolves to nil")
+
+		-- --- part on the compiled wall quads ---
+		local map0 = SectorMap.new(doc:Compile())
+		local geo0 = SectorGeometry.Build(map0)
+		local mids, lowers, uppers = 0, 0, 0
+		for _, w in ipairs(geo0.walls) do
+			if w.part == "mid" then mids += 1
+			elseif w.part == "lower" then lowers += 1
+			elseif w.part == "upper" then uppers += 1 end
+		end
+		check(mids + lowers + uppers == #geo0.walls, "wallpart: every emitted wall quad names its part")
+		check(lowers == 1 and uppers == 1,
+			"wallpart: the stepped portal contributes exactly one lower and one upper quad")
+		check(mids == 6, "wallpart: the six solid faces are all mid quads")
+
+		-- --- ClipCellToWallQuad: plain rect-vs-rect, and honestly so ---
+		local cu0, cu1, cz0, cz1 = SectorGeometry.ClipCellToWallQuad(0, 64, 0, 32, 16, 32, 0, 16)
+		check(cu0 == 16 and cu1 == 32 and cz0 == 0 and cz1 == 16,
+			"wallclip: a cell fully inside the quad passes through unchanged")
+		cu0, cu1 = SectorGeometry.ClipCellToWallQuad(0, 64, 0, 32, 56, 72, 0, 16)
+		check(cu0 == 56 and cu1 == 64, "wallclip: a cell overhanging the end of the wall is cut at the end")
+		local _, _, z0, z1 = SectorGeometry.ClipCellToWallQuad(0, 64, 0, 8, 0, 16, 0, 16)
+		check(z0 == 0 and z1 == 8, "wallclip: a cell taller than a short step is cut at the step's top")
+		check(SectorGeometry.ClipCellToWallQuad(0, 64, 0, 32, 80, 96, 0, 16) == nil,
+			"wallclip: a cell entirely past the wall clips to nothing")
+		check(SectorGeometry.ClipCellToWallQuad(0, 64, 0, 32, 0, 16, 40, 56) == nil,
+			"wallclip: a cell entirely above the quad clips to nothing")
+		check(SectorGeometry.ClipCellToWallQuad(0, 64, 0, 32, 64, 80, 0, 16) == nil,
+			"wallclip: a cell merely TOUCHING the end contributes no area")
+
+		-- --- Compile resolution ---
+		-- Four cells chosen so each exercises a different clip outcome, and so
+		-- every emitted triangle is identifiable by its highest vertex alone:
+		--   A edge 1 mid   cv 0  z  8..24  uncut          -> top y 56
+		--   B edge 4 lower cv 0  z  0..16  cut at the TOP -> top y 52
+		--   B edge 4 upper cv 1  z 16..32  cut at the BOTTOM -> top y 58
+		--   A edge 2 lower cv 0  entirely below A's floor -> nothing at all
+		doc:PaintWallTile(A, nil, 1, "mid",   0, 0, { set = "fixture", tile = "b" })
+		doc:PaintWallTile(B, nil, 4, "lower", 0, 0, { set = "fixture", tile = "a" })
+		doc:PaintWallTile(B, nil, 4, "upper", 0, 1, { set = "fixture", tile = "a" })
+		doc:PaintWallTile(A, nil, 2, "lower", 0, 0, { set = "fixture", tile = "a" })
+		local compiled = doc:Compile()
+		local wt = compiled.surfaceTiles and compiled.surfaceTiles.wall
+		check(wt ~= nil and #wt == 4, "wallmesh: every painted wall cell compiles through")
+		local byEdge = {}
+		for _, c in ipairs(wt or {}) do byEdge[c.sectorId .. ":" .. c.edgePos] = c end
+		local ca = byEdge[A .. ":2"]
+		check(ca ~= nil and ca.sectorIndex == 1 and ca.floorZ == 8,
+			"wallmesh: a compiled wall cell carries its compiled sector index and that sector's floorZ")
+		check(ca ~= nil and ca.x1 == 64 and ca.y1 == 0 and ca.x2 == 64 and ca.y2 == 64,
+			"wallmesh: the edge resolves to world endpoints in the DOCUMENT loop's direction")
+		local cb = byEdge[B .. ":4"]
+		check(cb ~= nil and cb.x1 == 64 and cb.y1 == 64 and cb.x2 == 64 and cb.y2 == 0,
+			"wallmesh: the other sector's record runs the same edge the OTHER way, as its own loop does")
+		check(cb ~= nil and cb.floorZ == 0,
+			"wallmesh: cv's origin is the painting sector's own floor, not the neighbour's")
+
+		-- --- Mesh emission ---
+		local map = SectorMap.new(compiled)
+		local realGet = Tileset.Get
+		Tileset.Get = function(n) return n == "fixture" and SET or nil end
+		local plan = SectorMeshBuilder.BuildPlan(map)
+		Tileset.Get = realGet
+		local ag
+		for _, g in ipairs(plan.groups) do
+			if g.tex == SET.image then ag = g end
+		end
+		check(ag ~= nil and #ag.tris == 6,
+			"wallmesh: three visible cells emit 2 triangles each; the cell on the invisible side emits none")
+		check(plan.liveGroups <= SectorMeshBuilder.EDITABLE_BUDGET,
+			"wallmesh: painting walls stays inside the live-editable budget")
+
+		-- Classify every triangle by its highest vertex — see the paint block
+		-- above for why that is unambiguous here.
+		local function topY(ti)
+			local m = -math.huge
+			for c = 1, 3 do
+				local y = ag.verts[ag.tris[ti][c]][2]
+				if y > m then m = y end
+			end
+			return m
+		end
+		local nLower, nMid, nUpper, nOther = 0, 0, 0, 0
+		for ti = 1, #ag.tris do
+			local t = topY(ti)
+			if math.abs(t - 52) < 1e-6 then nLower += 1
+			elseif math.abs(t - 56) < 1e-6 then nMid += 1
+			elseif math.abs(t - 58) < 1e-6 then nUpper += 1
+			else nOther += 1 end
+		end
+		check(nLower == 2 and nMid == 2 and nUpper == 2 and nOther == 0,
+			"wallmesh: each of the three visible cells lands on its own quad at its own height")
+
+		-- Each face's normal must match the base wall quad's own convention for
+		-- that side, or the tile faces away from the surface it decorates.
+		local frontOk, backOk = false, false
+		for ti, n in ipairs(ag and ag.norms or {}) do
+			check(math.abs(n[2]) < 1e-9, "wallmesh: wall tile " .. ti .. " has a purely horizontal normal")
+			-- A's outer wall at y=0 faces +map-y (into A); the shared boundary
+			-- at x=64 faces +map-x (into B, the back sector of that linedef).
+			if math.abs(n[3] - 1) < 1e-9 then frontOk = true end
+			if math.abs(n[1] - 1) < 1e-9 then backOk = true end
+		end
+		check(frontOk, "wallmesh: a cell on a one-sided wall faces INTO the sector that owns it")
+		check(backOk, "wallmesh: a cell painted from a linedef's BACK sector faces into that sector, mirrored")
+
+		-- The offset must push the tile off the wall TOWARD its own face.
+		local offOk = true
+		for ti, tri in ipairs(ag and ag.tris or {}) do
+			local n = ag.norms[ti]
+			for c = 1, 3 do
+				local v = ag.verts[tri[c]]
+				-- Walls sit at map x=64 (studs 16) and map y=0 (studs 0); a tile
+				-- on either must be displaced along its normal, never behind it.
+				if math.abs(n[1]) > 0.5 and v[1] * n[1] <= 16 * n[1] then offOk = false end
+				if math.abs(n[3]) > 0.5 and v[3] * n[3] <= 0 then offOk = false end
+			end
+		end
+		check(offOk, "wallmesh: tiles are nudged off the wall along their own normal, not into it")
+
+		-- THE atlas-safety assertion, restated for walls.
+		local inside, strict = true, true
+		for _, quv in ipairs(ag and ag.uvs or {}) do
+			for i = 1, 5, 2 do
+				local u, v = quv[i], quv[i + 1]
+				local inA = u >= 0 and u <= 16/64 and v >= 0 and v <= 16/64
+				local inB = u >= 16/64 and u <= 32/64 and v >= 0 and v <= 16/64
+				if not (inA or inB) then inside = false end
+				if u <= 0 or v <= 0 then strict = false end
+			end
+		end
+		check(inside, "wallmesh: every wall UV lies inside its own atlas tile — no wrap, no bleed")
+		check(strict, "wallmesh: the half-texel inset reaches wall tiles too")
+
+		-- An UNCUT cell must sample all four of its tile's corners at the four
+		-- matching corners of the quad. Containment alone does not pin the
+		-- mapping: collapsing the u term keeps every UV legally inside the tile
+		-- while squashing the art into a stripe (found by mutation testing, the
+		-- same way the floor version's four-corner check was).
+		--
+		-- The mid cell runs u 0..16 along (0,0)->(64,0) at z 8..24, so in world
+		-- studs its corners are x 0..4 (SCALE 0.25) and y 52..56.
+		local wantB = Tileset.UVRect(SET, "b")
+		local corners = {
+			{ 0, 56, wantB[1], "top-left" },
+			{ 4, 56, wantB[2], "top-right" },
+			{ 4, 52, wantB[3], "bottom-right" },
+			{ 0, 52, wantB[4], "bottom-left" },
+		}
+		local seen = {}
+		for ti, tri in ipairs(ag and ag.tris or {}) do
+			for c = 1, 3 do
+				local vtx = ag.verts[tri[c]]
+				local u, v = ag.uvs[ti][c * 2 - 1], ag.uvs[ti][c * 2]
+				for _, want in ipairs(corners) do
+					if math.abs(vtx[1] - want[1]) < 1e-6 and math.abs(vtx[2] - want[2]) < 1e-6
+						and math.abs(u - want[3][1]) < 1e-6 and math.abs(v - want[3][2]) < 1e-6 then
+						seen[want[4]] = true
+					end
+				end
+			end
+		end
+		local allCorners = true
+		for _, want in ipairs(corners) do
+			if not seen[want[4]] then allCorners = false end
+		end
+		check(allCorners,
+			"wallmesh: an uncut wall cell maps all four tile corners to the matching quad corners (pins u AND v)")
+
+		-- Cells CUT by a step must sample the matching FRACTION of their tile
+		-- rather than stretching the whole tile into whatever survived. The two
+		-- step cells are cut from opposite ends of the same 16px cell: the lower
+		-- one keeps its tile's bottom half, the upper one its top half. Checked
+		-- together because either alone passes with the clip ignoring one bound.
+		local wantA = Tileset.UVRect(SET, "a")
+		local topV, botV = wantA[1][2], wantA[4][2]
+		local midV = (topV + botV) / 2
+		local lowerVs, upperVs = {}, {}
+		for ti, tri in ipairs(ag and ag.tris or {}) do
+			local bucket = if math.abs(topY(ti) - 52) < 1e-6 then lowerVs
+				elseif math.abs(topY(ti) - 58) < 1e-6 then upperVs
+				else nil
+			if bucket then
+				for c = 1, 3 do
+					bucket[string.format("%.6f", ag.uvs[ti][c * 2])] = true
+				end
+			end
+		end
+		local function only(set, a, b)
+			local n = 0
+			for k in pairs(set) do
+				n += 1
+				if k ~= string.format("%.6f", a) and k ~= string.format("%.6f", b) then return false end
+			end
+			return n == 2
+		end
+		check(only(lowerVs, midV, botV),
+			"wallmesh: a cell cut at its TOP samples its tile's midpoint down to its bottom edge, nothing else")
+		check(only(upperVs, topV, midV),
+			"wallmesh: a cell cut at its BOTTOM samples its tile's top edge down to its midpoint, nothing else")
+
+		-- An unresolvable cell (tileset gone) must be skipped, not fatal.
+		Tileset.Get = function() return nil end
+		local okBad, badPlan = pcall(function() return SectorMeshBuilder.BuildPlan(map) end)
+		Tileset.Get = realGet
+		check(okBad and badPlan ~= nil,
+			"wallmesh: wall cells whose tileset is missing are skipped, and the rest of the map still builds")
+	end
+	run()
+end
+
+-- ============================================================
+-- Wall tiles, part 3: handedness against authored winding.
+--
+-- A cell's POSITION along a wall counts from its sector's own loop direction,
+-- but whether that direction reads left-to-right for someone standing in the
+-- room depends on which way the sector was WOUND. The compiler normalizes
+-- winding; a hand-authored document is not obliged to. Left alone, tiles come
+-- out mirrored on exactly the walls whose authored loop runs against the
+-- convention — correct on every map you happen to test, wrong on one you don't.
+--
+-- Two identical rooms with OPPOSITE winding, painted on the wall each one looks
+-- north at. A viewer in either has +x on their right, so the invariant is the
+-- same for both and does not depend on the winding at all: further right on
+-- screen must mean further right in the atlas.
+-- ============================================================
+do
+	local run = function()
+		local SET = {
+			image = "rbxassetid://windatlas", imageW = 64, imageH = 64,
+			tiles = { a = { col = 0, row = 0 } },
+		}
+		local d = SectorDocument.new("Winding")
+		-- N is wound the way every shipped map is; R is the same room authored
+		-- the other way round, so its north wall is edge 4 running -x.
+		local N = d:Sector({ floorZ = 0, ceilZ = 16, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		local R = d:Sector({ floorZ = 0, ceilZ = 16, floorTex = "f", wallTex = "w",
+			points = { {0,128}, {0,192}, {64,192}, {64,128} } })
+		d:PaintWallTile(N, nil, 1, "mid", 0, 0, { set = "fixture", tile = "a" })
+		d:PaintWallTile(R, nil, 4, "mid", 0, 0, { set = "fixture", tile = "a" })
+
+		local map = SectorMap.new(d:Compile())
+		local realGet = Tileset.Get
+		Tileset.Get = function(n) return n == "fixture" and SET or nil end
+		local plan = SectorMeshBuilder.BuildPlan(map)
+		Tileset.Get = realGet
+		local ag
+		for _, g in ipairs(plan.groups) do
+			if g.tex == SET.image then ag = g end
+		end
+		check(ag ~= nil and #ag.tris == 4,
+			"wallwind: both rooms emit their cell regardless of authored winding")
+
+		-- Both walls run along x at a constant map y, so within one triangle any
+		-- two corners at the same HEIGHT differ only in x — and the one further
+		-- +x must carry the larger atlas u, in both rooms.
+		local pairsChecked, agree = 0, true
+		for ti, tri in ipairs(ag and ag.tris or {}) do
+			for i = 1, 3 do
+				for j = i + 1, 3 do
+					local a, b = ag.verts[tri[i]], ag.verts[tri[j]]
+					if math.abs(a[2] - b[2]) < 1e-6 and math.abs(a[1] - b[1]) > 1e-6 then
+						local ua = ag.uvs[ti][i * 2 - 1]
+						local ub = ag.uvs[ti][j * 2 - 1]
+						pairsChecked += 1
+						if (b[1] - a[1]) * (ub - ua) <= 0 then agree = false end
+					end
+				end
+			end
+		end
+		check(pairsChecked >= 4, "wallwind: the fixture actually produced same-height corner pairs to compare")
+		check(agree,
+			"wallwind: atlas u increases with the viewer's right on BOTH windings — a reversed loop mirrors "
+				.. "the tile back rather than rendering the art backwards")
+
+		-- And the two rooms genuinely disagree about direction, or the check
+		-- above would be vacuous: N's cell runs +x from x=0, R's runs -x from
+		-- x=64, yet both land the tile the same way up.
+		local nMin, rMax = math.huge, -math.huge
+		for _, v in ipairs(ag and ag.verts or {}) do
+			if v[3] < 1 and v[1] < nMin then nMin = v[1] end          -- N's wall, map y ~0
+			if v[3] > 31 and v[1] > rMax then rMax = v[1] end         -- R's wall, map y ~128
+		end
+		check(nMin == 0 and rMax == 16,
+			"wallwind: the two cells really do start from opposite ends of their walls")
+	end
+	run()
+end
+
+-- ============================================================
+-- SplitEdge vs painted wall cells (surface painting, stage 6b).
+--
+-- THE hazard of the whole stage. Inserting a vertex renumbers every subsequent
+-- edgePos on that loop, and a wall cell IS an edgePos — so without this,
+-- splitting a wall silently relocates art onto a different wall, with no error
+-- and nothing on screen to suggest what happened. That is why the renumbering
+-- lives inside SplitEdge itself and why these assertions are the priority of
+-- the stage rather than a nicety.
+-- ============================================================
+do
+	local run = function()
+		local SET = { imageW = 64, imageH = 64, tiles = { a = { col = 0, row = 0 } } }
+		local realGet = Tileset.Get
+		Tileset.Get = function(n) return n == "fixture" and SET or nil end
+
+		-- 64x64 room; edge 1 runs (0,0)->(64,0), so its four 16px cells are
+		-- cu 0..3 and a split at x=32 falls exactly on the cu1/cu2 boundary.
+		local d = SectorDocument.new("SplitWall")
+		local s = d:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		-- A second, untouched sector: nothing of its paint may move.
+		local other = d:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,128}, {64,128}, {64,192}, {0,192} } })
+		for cu = 0, 3 do
+			d:PaintWallTile(s, nil, 1, "mid", cu, 0, { set = "fixture", tile = "a" })
+		end
+		d:PaintWallTile(s, nil, 2, "mid", 0, 0, { set = "fixture", tile = "a" })
+		d:PaintWallTile(other, nil, 1, "mid", 3, 0, { set = "fixture", tile = "a" })
+		local total = #d:WallTiles()
+
+		d:SplitEdge(s, 1, 32, 0)
+		check(#d:WallTiles() == total, "splitwall: splitting an edge neither loses nor duplicates painted cells")
+
+		-- Cells before the split point stay exactly where they were.
+		check(d:GetWallTile(s, nil, 1, "mid", 0, 0) ~= nil and d:GetWallTile(s, nil, 1, "mid", 1, 0) ~= nil,
+			"splitwall: cells before the split stay on the original edge at the same cu")
+		-- Cells past it move onto the new half with cu rebased to its origin.
+		check(d:GetWallTile(s, nil, 2, "mid", 0, 0) ~= nil,
+			"splitwall: the first cell past the split becomes cu 0 of the NEW edge")
+		check(d:GetWallTile(s, nil, 2, "mid", 1, 0) ~= nil,
+			"splitwall: the second cell past the split rebases to cu 1, keeping their spacing")
+		check(d:GetWallTile(s, nil, 1, "mid", 2, 0) == nil and d:GetWallTile(s, nil, 1, "mid", 3, 0) == nil,
+			"splitwall: nothing is left behind on the original edge past the split")
+		-- Every LATER edge shifts up by one — the bug this whole function exists
+		-- to prevent.
+		check(d:GetWallTile(s, nil, 3, "mid", 0, 0) ~= nil,
+			"splitwall: art on a later edge follows its edge's renumbering (edge 2 -> 3)")
+		check(d:GetWallTile(s, nil, 2, "mid", 0, 0).cu == 0,
+			"splitwall: the shifted cell did not also land on the split edge's new half")
+		-- And a different sector's loop is untouched.
+		check(d:GetWallTile(other, nil, 1, "mid", 3, 0) ~= nil,
+			"splitwall: another sector's painted walls are not renumbered")
+
+		-- A split that does NOT land on a cell boundary rounds — art can shift
+		-- by up to half a cell, which is inherent (the new edge's grid genuinely
+		-- starts elsewhere) and far better than pointing at the wrong wall.
+		local r = SectorDocument.new("SplitRound")
+		local rs = r:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		r:PaintWallTile(rs, nil, 1, "mid", 2, 0, { set = "fixture", tile = "a" })  -- spans u 32..48
+		r:SplitEdge(rs, 1, 24, 0)  -- splitU 24, mid-cell
+		check(r:GetWallTile(rs, nil, 2, "mid", 1, 0) ~= nil,
+			"splitwall: an off-grid split rebases by rounding, landing the cell on the nearest new cell")
+
+		-- A cell whose tileset is unknown cannot be measured, so it stays put
+		-- rather than being rebased against a guessed cell size.
+		local u = SectorDocument.new("SplitUnknown")
+		local us = u:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		u:PaintWallTile(us, nil, 1, "mid", 3, 0, { set = "gone", tile = "a" })
+		u:SplitEdge(us, 1, 32, 0)
+		check(u:GetWallTile(us, nil, 1, "mid", 3, 0) ~= nil,
+			"splitwall: a cell whose tileset is missing stays put instead of being rebased on a guess")
+
+		-- Splitting a wall with nothing painted on it must still work.
+		local e = SectorDocument.new("SplitEmpty")
+		local es = e:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		local okEmpty = pcall(function() e:SplitEdge(es, 1, 32, 0) end)
+		check(okEmpty, "splitwall: splitting an unpainted edge is unaffected by the renumbering pass")
+
+		Tileset.Get = realGet
+	end
+	run()
+end
+
+-- ============================================================
+-- Scanline cell coverage (surface painting, stage 3): SectorTopDown's raster
+-- blits painted cells as a SOURCE SWAP over the trapezoid span it already
+-- computed for the floor, walking that span in cell-sized runs via
+-- Tileset.CellRange. The property that has to hold is exact tiling: iterating
+-- the returned range and clamping each cell to the span must cover every pixel
+-- ONCE — a gap shows as an unpainted seam, an overlap as a doubled edge texel.
+-- This is the actual function the raster calls, not a replica of it.
+-- ============================================================
+do
+	local run = function()
+		local S16 = { imageW = 64, imageH = 64, tiles = { t = { col = 0, row = 0 } } }
+		local S32 = { imageW = 64, imageH = 64, tileW = 32, tileH = 32,
+			tiles = { t = { col = 0, row = 0 } } }
+
+		-- Exhaustive coverage check over many spans and both tile sizes,
+		-- including spans that start and end mid-cell and spans crossing zero.
+		local function coversExactly(set, a, b)
+			local cw = Tileset.TileSize(set)
+			local seen = {}
+			local cxA, cxB = Tileset.CellRange(set, a, b)
+			for cx = cxA, cxB do
+				local cellX0 = cx * cw
+				local runA = math.max(cellX0, a)
+				local runB = math.min(cellX0 + cw - 1, b)
+				for px = runA, runB do
+					if seen[px] then return false, "doubled pixel " .. px end
+					seen[px] = true
+				end
+			end
+			for px = a, b do
+				if not seen[px] then return false, "gap at pixel " .. px end
+			end
+			return true
+		end
+
+		local allOk, firstErr = true, nil
+		for _, set in ipairs({ S16, S32 }) do
+			for a = -40, 40 do
+				for len = 0, 40 do
+					local ok, err = coversExactly(set, a, a + len)
+					if not ok and allOk then
+						allOk, firstErr = false, string.format("a=%d len=%d: %s", a, len, err)
+					end
+				end
+			end
+		end
+		check(allOk, "scanline: cell runs tile a span exactly — no gaps, no doubled pixels"
+			.. (firstErr and (" [" .. firstErr .. "]") or ""))
+
+		-- Concrete boundary cases, so a wholesale regression can't hide behind
+		-- the sweep above passing vacuously.
+		local a1, b1 = Tileset.CellRange(S16, 0, 15)
+		check(a1 == 0 and b1 == 0, "scanline: a span inside one cell yields exactly that cell")
+		a1, b1 = Tileset.CellRange(S16, 0, 16)
+		check(a1 == 0 and b1 == 1, "scanline: a span reaching the next cell's first px includes it")
+		a1, b1 = Tileset.CellRange(S16, 15, 16)
+		check(a1 == 0 and b1 == 1, "scanline: a span straddling a cell boundary yields both cells")
+		a1, b1 = Tileset.CellRange(S16, -1, -1)
+		check(a1 == -1 and b1 == -1, "scanline: negative world px map to negative cells")
+		a1, b1 = Tileset.CellRange(S32, 0, 63)
+		check(a1 == 0 and b1 == 1, "scanline: a 32px tileset halves the cell count over the same span")
+
+		-- Viewport culling for the editor's painted-cell layer. The edit camera
+		-- is TOP-LEFT anchored, and assuming a centered one culls everything
+		-- past the middle of the screen while still drawing the top-left corner
+		-- correctly — a shipped bug (2026-08-11), reported as "tiles only render
+		-- in the top-left to the middle". These pin the convention.
+		local vx0, vy0, vx1, vy1 = SectorEditPicking2D.ViewBounds(0, 0, 1, 960, 540)
+		check(vx0 == 0 and vy0 == 0 and vx1 == 960 and vy1 == 540,
+			"viewbounds: at origin/zoom 1 the visible rect is the whole canvas, anchored at the camera")
+		vx0, vy0, vx1, vy1 = SectorEditPicking2D.ViewBounds(100, 50, 2, 960, 540)
+		check(vx0 == 100 and vy0 == 50, "viewbounds: the rect STARTS at the camera, not centered on it")
+		check(vx1 == 100 + 480 and vy1 == 50 + 270, "viewbounds: the rect extends one full viewport forward")
+		-- The corner round-trip: screen (0,0) and (W,H) must map to the rect's
+		-- corners, which is the property the cull actually depends on.
+		local wx, wy = SectorEditPicking2D.ScreenToWorld(100, 50, 2, 0, 0)
+		check(wx == vx0 and wy == vy0, "viewbounds: screen top-left maps to the rect's min corner")
+		wx, wy = SectorEditPicking2D.ScreenToWorld(100, 50, 2, 960, 540)
+		check(wx == vx1 and wy == vy1, "viewbounds: screen bottom-right maps to the rect's max corner")
+		-- A cell at the far bottom-right of the view must survive the cull.
+		local farX, farY = vx1 - 8, vy1 - 8
+		check(farX >= vx0 and farX <= vx1 and farY >= vy0 and farY <= vy1,
+			"viewbounds: a cell near the bottom-right of the view is inside the cull rect")
+
+		-- CellRange and CellBounds must agree — the raster derives each run's
+		-- x0 from CellBounds and its index from CellRange, so a disagreement
+		-- would offset the art by a cell.
+		local agree = true
+		for cx = -4, 8 do
+			local x0 = Tileset.CellBounds(S16, cx, 0)
+			local ra = Tileset.CellRange(S16, x0, x0)
+			if ra ~= cx then agree = false end
+		end
+		check(agree, "scanline: CellRange and CellBounds agree on which cell a world px belongs to")
+	end
+	run()
+end
+
+-- ============================================================
+-- Paint-decision composition (surface painting, stage 2): the rule
+-- SectorEditOverlay._paintCell applies — resolve the cell, take the sector
+-- under its CENTER, then paint/erase — exercised against the same modules the
+-- overlay composes. The overlay itself is Roblox UI and stays untested (as with
+-- every other editor UI module); what is worth pinning is that these pieces
+-- compose to the intended clipping and no-op behavior, which is where a real
+-- bug would actually live.
+-- ============================================================
+do
+	local run = function()
+		local SET16 = { imageW = 64, imageH = 64, tiles = { t = { col = 0, row = 0 } } }
+		local SET32 = { imageW = 64, imageH = 64, tileW = 32, tileH = 32,
+			tiles = { t = { col = 0, row = 0 } } }
+
+		local d = SectorDocument.new("Paint")
+		-- One 64x64 room at the origin; everything outside it is void.
+		local sid = d:Sector({
+			floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} },
+		})
+
+		-- The overlay's rule, replicated exactly.
+		local function paintAt(set, wx, wy, erase)
+			local cx, cy = Tileset.WorldToCell(set, wx, wy)
+			local ccx, ccy = Tileset.CellCenter(set, cx, cy)
+			local sector = SectorEditPicking2D.SectorAt(d, ccx, ccy)
+			if not sector then return false, nil end
+			if erase then return d:EraseFloorTile(sector, cx, cy), sector end
+			d:PaintFloorTile(sector, cx, cy, { set = "s", tile = "t" })
+			return true, sector
+		end
+
+		-- Inside the room: paints, and lands in the cell the click was in.
+		local ok, sector = paintAt(SET16, 20, 20)
+		check(ok and sector == sid, "paint: a click inside a sector paints into that sector")
+		check(d:GetFloorTile(sid, 1, 1) ~= nil, "paint: (20,20) at 16px lands in cell (1,1)")
+
+		-- Outside the room: clipped, nothing painted.
+		local before = #d:FloorTiles()
+		ok = paintAt(SET16, 200, 200)
+		check(not ok, "paint: a click over void paints nothing")
+		check(#d:FloorTiles() == before, "paint: a clipped click leaves the document untouched")
+
+		-- Center-based ownership: a click just INSIDE the room but in a cell
+		-- whose center falls outside is rejected, and vice versa. This is the
+		-- property that makes a cell's owner stable no matter where in the cell
+		-- you click — clicking anywhere in a cell must agree.
+		local a1 = select(2, paintAt(SET16, 33, 33))
+		local a2 = select(2, paintAt(SET16, 46, 46))
+		check(a1 == a2 and a1 == sid,
+			"paint: two clicks in the same cell resolve to the same owning sector")
+		check(#d:FloorTiles() == before + 1,
+			"paint: two clicks in one cell produce ONE record, not two")
+
+		-- A cell straddling the boundary: center at (72,8) is outside the room.
+		ok = paintAt(SET16, 66, 8)
+		check(not ok, "paint: a cell whose CENTER is outside the sector is not painted")
+
+		-- Erase only reports a change when something was there.
+		local erased = paintAt(SET16, 20, 20, true)
+		check(erased, "paint: erasing a painted cell reports a change")
+		erased = paintAt(SET16, 20, 20, true)
+		check(not erased, "paint: erasing an already-empty cell reports no change")
+
+		-- Non-default tile size: the same world point resolves to a different
+		-- cell, so the tileset's own size drives the grid (not the editor's
+		-- _gridSize preference).
+		local c16x = Tileset.WorldToCell(SET16, 40, 40)
+		local c32x = Tileset.WorldToCell(SET32, 40, 40)
+		check(c16x == 2 and c32x == 1, "paint: cell resolution follows the TILESET's tile size")
+		ok, sector = paintAt(SET32, 40, 40)
+		check(ok and d:GetFloorTile(sector, 1, 1) ~= nil,
+			"paint: a 32px tileset paints a 32px cell in the same sector")
+	end
+	run()
+end
+
+-- ============================================================
 -- SectorDocument (editor Phase 1): Compile() must produce output SectorMap.new
 -- accepts identically to an equivalent hand-built SectorMapBuilder map, and
 -- shared vertices must actually be ONE document id (not two coincident ones)
@@ -640,114 +2224,125 @@ check(math.abs(gOff.uvs[1][1] - (gBase.uvs[1][1] + 1)) < 0.001
 -- decal triangles into the SAME per-(texture,light) group as co-textured
 -- geometry rather than spending a live EditableMesh per decal.
 -- ============================================================
+do
+	-- Frame-wrapped (see the register-ceiling note at the SectorAcoustics
+	-- banner): this section declares ~29 top-level locals, and chunk-level
+	-- locals are never freed before end-of-chunk. Moving it into a function
+	-- body gives it a fresh register frame and hands those registers back to
+	-- the rest of the file — which is what made room for the surface-tile
+	-- sections without any of them having to be squeezed.
+	local run = function()
 
--- Floor decal, no rotation: a 16x16 quad centered at (32,32) on floorZ 0.
-local docD = SectorDocument.new("DocDecal")
-local secD = docD:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
-docD:AddDecal({ surface = "floor", sectorId = secD, x = 32, y = 32, width = 16, height = 16, tex = "d" })
-local mapD = SectorMap.new(docD:Compile())
-local qFloor = SectorGeometry.DecalQuad(mapD, mapD.data.decals[1])
-check(qFloor ~= nil, "decal geometry: floor decal resolves")
-check(math.abs(qFloor.corners[1][1] - 40) < 0.01 and math.abs(qFloor.corners[1][2] - 40) < 0.01
-	and qFloor.corners[1][3] == 0, "decal geometry: floor decal corner 1 at (40,40,floorZ=0)")
-check(math.abs(qFloor.corners[3][1] - 24) < 0.01 and math.abs(qFloor.corners[3][2] - 24) < 0.01,
-	"decal geometry: floor decal corner 3 at (24,24)")
-check(qFloor.normal[1] == 0 and qFloor.normal[2] == 1 and qFloor.normal[3] == 0,
-	"decal geometry: floor decal normal points world +Y")
+		-- Floor decal, no rotation: a 16x16 quad centered at (32,32) on floorZ 0.
+		local docD = SectorDocument.new("DocDecal")
+		local secD = docD:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		docD:AddDecal({ surface = "floor", sectorId = secD, x = 32, y = 32, width = 16, height = 16, tex = "d" })
+		local mapD = SectorMap.new(docD:Compile())
+		local qFloor = SectorGeometry.DecalQuad(mapD, mapD.data.decals[1])
+		check(qFloor ~= nil, "decal geometry: floor decal resolves")
+		check(math.abs(qFloor.corners[1][1] - 40) < 0.01 and math.abs(qFloor.corners[1][2] - 40) < 0.01
+			and qFloor.corners[1][3] == 0, "decal geometry: floor decal corner 1 at (40,40,floorZ=0)")
+		check(math.abs(qFloor.corners[3][1] - 24) < 0.01 and math.abs(qFloor.corners[3][2] - 24) < 0.01,
+			"decal geometry: floor decal corner 3 at (24,24)")
+		check(qFloor.normal[1] == 0 and qFloor.normal[2] == 1 and qFloor.normal[3] == 0,
+			"decal geometry: floor decal normal points world +Y")
 
--- Floor decal, rotated 90 degrees: corner 1 should land where the UNROTATED
--- corner 2 was, since a 90-degree turn of a square about its center cycles
--- each corner to the next corner's position.
-local docR = SectorDocument.new("DocDecalRot")
-local secR = docR:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
-docR:AddDecal({ surface = "floor", sectorId = secR, x = 32, y = 32, width = 16, height = 16, rotation = 90, tex = "d" })
-local mapR = SectorMap.new(docR:Compile())
-local qRot = SectorGeometry.DecalQuad(mapR, mapR.data.decals[1])
-check(math.abs(qRot.corners[1][1] - 24) < 0.01 and math.abs(qRot.corners[1][2] - 40) < 0.01,
-	"decal geometry: a 90-degree rotation cycles corner 1 to corner 2's original position")
+		-- Floor decal, rotated 90 degrees: corner 1 should land where the UNROTATED
+		-- corner 2 was, since a 90-degree turn of a square about its center cycles
+		-- each corner to the next corner's position.
+		local docR = SectorDocument.new("DocDecalRot")
+		local secR = docR:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		docR:AddDecal({ surface = "floor", sectorId = secR, x = 32, y = 32, width = 16, height = 16, rotation = 90, tex = "d" })
+		local mapR = SectorMap.new(docR:Compile())
+		local qRot = SectorGeometry.DecalQuad(mapR, mapR.data.decals[1])
+		check(math.abs(qRot.corners[1][1] - 24) < 0.01 and math.abs(qRot.corners[1][2] - 40) < 0.01,
+			"decal geometry: a 90-degree rotation cycles corner 1 to corner 2's original position")
 
--- Wall decal: anchored to edge 1 (0,0)->(64,0) of a one-sector map, u=8
--- v=2 width=16 height=8. Document-level edge resolution reads straight from
--- this document's own vertex/loop data (untouched by the scratch builder's
--- internal winding correction), so x1/y1/x2/y2 land exactly as authored.
-local docW = SectorDocument.new("DocDecalWall")
-local secW = docW:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
-docW:AddDecal({ surface = "wall", sectorId = secW, edgePos = 1, u = 8, v = 2, width = 16, height = 8, tex = "d" })
-local mapW = SectorMap.new(docW:Compile())
-local wallDecal = mapW.data.decals[1]
-check(wallDecal.x1 == 0 and wallDecal.y1 == 0 and wallDecal.x2 == 64 and wallDecal.y2 == 0,
-	"decal geometry: wall decal resolves its edge to exact document-authored endpoints")
-check(wallDecal.z0 == 0 and wallDecal.z1 == 16, "decal geometry: wall decal inherits its sector's floor/ceil heights")
-local qWall = SectorGeometry.DecalQuad(mapW, wallDecal)
--- Center of this quad (u=8,width=16 -> center u=16; v=2,height=8,floorZ=0 ->
--- center z=6): corner 1 = center + (hw,hh) = (u=24, z=10), the image's
--- top-right (near the ceiling, per the shared v-fix; near u1, per the u-fix).
-check(math.abs(qWall.corners[1][1] - 24) < 0.01 and qWall.corners[1][3] == 10,
-	"decal geometry: wall decal corner 1 at (u=24, z=10) — top-right of the quad")
-check(math.abs(qWall.corners[2][1] - 8) < 0.01 and qWall.corners[2][3] == 10
-	and math.abs(qWall.corners[3][1] - 8) < 0.01 and qWall.corners[3][3] == 2,
-	"decal geometry: wall decal spans u=8..24, z=2..10")
-check(qWall.normal[1] == 0 and qWall.normal[2] == 0 and qWall.normal[3] == -1,
-	"decal geometry: wall decal normal matches the wall-quad convention")
+		-- Wall decal: anchored to edge 1 (0,0)->(64,0) of a one-sector map, u=8
+		-- v=2 width=16 height=8. Document-level edge resolution reads straight from
+		-- this document's own vertex/loop data (untouched by the scratch builder's
+		-- internal winding correction), so x1/y1/x2/y2 land exactly as authored.
+		local docW = SectorDocument.new("DocDecalWall")
+		local secW = docW:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		docW:AddDecal({ surface = "wall", sectorId = secW, edgePos = 1, u = 8, v = 2, width = 16, height = 8, tex = "d" })
+		local mapW = SectorMap.new(docW:Compile())
+		local wallDecal = mapW.data.decals[1]
+		check(wallDecal.x1 == 0 and wallDecal.y1 == 0 and wallDecal.x2 == 64 and wallDecal.y2 == 0,
+			"decal geometry: wall decal resolves its edge to exact document-authored endpoints")
+		check(wallDecal.z0 == 0 and wallDecal.z1 == 16, "decal geometry: wall decal inherits its sector's floor/ceil heights")
+		local qWall = SectorGeometry.DecalQuad(mapW, wallDecal)
+		-- Center of this quad (u=8,width=16 -> center u=16; v=2,height=8,floorZ=0 ->
+		-- center z=6): corner 1 = center + (hw,hh) = (u=24, z=10), the image's
+		-- top-right (near the ceiling, per the shared v-fix; near u1, per the u-fix).
+		check(math.abs(qWall.corners[1][1] - 24) < 0.01 and qWall.corners[1][3] == 10,
+			"decal geometry: wall decal corner 1 at (u=24, z=10) — top-right of the quad")
+		check(math.abs(qWall.corners[2][1] - 8) < 0.01 and qWall.corners[2][3] == 10
+			and math.abs(qWall.corners[3][1] - 8) < 0.01 and qWall.corners[3][3] == 2,
+			"decal geometry: wall decal spans u=8..24, z=2..10")
+		check(qWall.normal[1] == 0 and qWall.normal[2] == 0 and qWall.normal[3] == -1,
+			"decal geometry: wall decal normal matches the wall-quad convention")
 
--- Wall decal, rotated 90 degrees: a SEPARATE square (16x16, unlike the
--- 16x8 rectangle above) fixture, so a 90-degree turn cleanly cycles corner 1
--- to the UNROTATED corner 2's position, exactly the same "square rotation"
--- property the floor-decal rotation test above already exercises — a
--- rectangular decal's corners don't map onto each other's ORIGINAL positions
--- under a 90-degree turn (its footprint's u/v extents swap instead), so a
--- square keeps this assertion simple and directly comparable to the floor
--- case. Confirms rotation turns the image within the wall's own (u = along
--- edge, v = world height) plane, the same 2-D-rotation code path as
--- floor/ceiling, just in this different local basis.
-local docWR = SectorDocument.new("DocDecalWallRot")
-local secWR = docWR:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
-docWR:AddDecal({ surface = "wall", sectorId = secWR, edgePos = 1, u = 8, v = 2, width = 16, height = 16, tex = "d" })
-local mapWUnrot = SectorMap.new(docWR:Compile())
-local qWallUnrot = SectorGeometry.DecalQuad(mapWUnrot, mapWUnrot.data.decals[1])
-check(math.abs(qWallUnrot.corners[2][1] - 8) < 0.01 and math.abs(qWallUnrot.corners[2][3] - 18) < 0.01,
-	"decal geometry: wall-decal-rotation fixture's unrotated corner 2 is at (u=8, z=18) — the target position below")
+		-- Wall decal, rotated 90 degrees: a SEPARATE square (16x16, unlike the
+		-- 16x8 rectangle above) fixture, so a 90-degree turn cleanly cycles corner 1
+		-- to the UNROTATED corner 2's position, exactly the same "square rotation"
+		-- property the floor-decal rotation test above already exercises — a
+		-- rectangular decal's corners don't map onto each other's ORIGINAL positions
+		-- under a 90-degree turn (its footprint's u/v extents swap instead), so a
+		-- square keeps this assertion simple and directly comparable to the floor
+		-- case. Confirms rotation turns the image within the wall's own (u = along
+		-- edge, v = world height) plane, the same 2-D-rotation code path as
+		-- floor/ceiling, just in this different local basis.
+		local docWR = SectorDocument.new("DocDecalWallRot")
+		local secWR = docWR:Sector({ floorZ = 0, ceilZ = 16, points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		docWR:AddDecal({ surface = "wall", sectorId = secWR, edgePos = 1, u = 8, v = 2, width = 16, height = 16, tex = "d" })
+		local mapWUnrot = SectorMap.new(docWR:Compile())
+		local qWallUnrot = SectorGeometry.DecalQuad(mapWUnrot, mapWUnrot.data.decals[1])
+		check(math.abs(qWallUnrot.corners[2][1] - 8) < 0.01 and math.abs(qWallUnrot.corners[2][3] - 18) < 0.01,
+			"decal geometry: wall-decal-rotation fixture's unrotated corner 2 is at (u=8, z=18) — the target position below")
 
-docWR:SetDecal(next(docWR:Decals()), { rotation = 90 })
-local mapWRot = SectorMap.new(docWR:Compile())
-local qWallRot = SectorGeometry.DecalQuad(mapWRot, mapWRot.data.decals[1])
-check(math.abs(qWallRot.corners[1][1] - 8) < 0.01 and math.abs(qWallRot.corners[1][3] - 18) < 0.01,
-	"decal geometry: a 90-degree wall-decal rotation cycles corner 1 to corner 2's original position (u=8, z=18)")
+		docWR:SetDecal(next(docWR:Decals()), { rotation = 90 })
+		local mapWRot = SectorMap.new(docWR:Compile())
+		local qWallRot = SectorGeometry.DecalQuad(mapWRot, mapWRot.data.decals[1])
+		check(math.abs(qWallRot.corners[1][1] - 8) < 0.01 and math.abs(qWallRot.corners[1][3] - 18) < 0.01,
+			"decal geometry: a 90-degree wall-decal rotation cycles corner 1 to corner 2's original position (u=8, z=18)")
 
--- Mesh grouping: a floor decal sharing its sector's floor texture must land
--- in the SAME (texture,light) group as the floor triangles, not a new one —
--- the whole point of not spending a live EditableMesh per decal.
-local docG = SectorDocument.new("DocDecalGroup")
-local secG = docG:Sector({
-	floorZ = 0, ceilZ = 16, floorTex = "f", ceilTex = "c",
-	points = { {0,0}, {64,0}, {64,64}, {0,64} },
-})
-local planNoDecal = SectorMeshBuilder.BuildPlan(SectorMap.new(docG:Compile()))
-local function findGroup(plan, tex)
-	for _, g in ipairs(plan.groups) do
-		if g.tex == tex then return g end
+		-- Mesh grouping: a floor decal sharing its sector's floor texture must land
+		-- in the SAME (texture,light) group as the floor triangles, not a new one —
+		-- the whole point of not spending a live EditableMesh per decal.
+		local docG = SectorDocument.new("DocDecalGroup")
+		local secG = docG:Sector({
+			floorZ = 0, ceilZ = 16, floorTex = "f", ceilTex = "c",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} },
+		})
+		local planNoDecal = SectorMeshBuilder.BuildPlan(SectorMap.new(docG:Compile()))
+		local function findGroup(plan, tex)
+			for _, g in ipairs(plan.groups) do
+				if g.tex == tex then return g end
+			end
+			return nil
+		end
+		local floorGroupBefore = findGroup(planNoDecal, "f")
+		local countBefore = #floorGroupBefore.tris
+		local groupCountBefore = #planNoDecal.groups
+
+		docG:AddDecal({ surface = "floor", sectorId = secG, x = 32, y = 32, width = 16, height = 16, tex = "f" })
+		local planWithDecal = SectorMeshBuilder.BuildPlan(SectorMap.new(docG:Compile()))
+		check(#planWithDecal.groups == groupCountBefore,
+			"meshplan: a same-texture decal adds no new group (rides the existing floor group)")
+		local floorGroupAfter = findGroup(planWithDecal, "f")
+		check(#floorGroupAfter.tris == countBefore + 2,
+			"meshplan: the decal contributes exactly 2 triangles to the shared group")
+
+		-- A decal with its OWN unique texture still gets exactly one (small) group,
+		-- proving decals aren't silently dropped when they don't share a texture.
+		docG:AddDecal({ surface = "floor", sectorId = secG, x = 16, y = 16, width = 8, height = 8, tex = "unique_decal_tex" })
+		local planTwoDecals = SectorMeshBuilder.BuildPlan(SectorMap.new(docG:Compile()))
+		check(#planTwoDecals.groups == groupCountBefore + 1,
+			"meshplan: a decal with a new texture adds exactly one new group")
+
 	end
-	return nil
+	run()
 end
-local floorGroupBefore = findGroup(planNoDecal, "f")
-local countBefore = #floorGroupBefore.tris
-local groupCountBefore = #planNoDecal.groups
-
-docG:AddDecal({ surface = "floor", sectorId = secG, x = 32, y = 32, width = 16, height = 16, tex = "f" })
-local planWithDecal = SectorMeshBuilder.BuildPlan(SectorMap.new(docG:Compile()))
-check(#planWithDecal.groups == groupCountBefore,
-	"meshplan: a same-texture decal adds no new group (rides the existing floor group)")
-local floorGroupAfter = findGroup(planWithDecal, "f")
-check(#floorGroupAfter.tris == countBefore + 2,
-	"meshplan: the decal contributes exactly 2 triangles to the shared group")
-
--- A decal with its OWN unique texture still gets exactly one (small) group,
--- proving decals aren't silently dropped when they don't share a texture.
-docG:AddDecal({ surface = "floor", sectorId = secG, x = 16, y = 16, width = 8, height = 8, tex = "unique_decal_tex" })
-local planTwoDecals = SectorMeshBuilder.BuildPlan(SectorMap.new(docG:Compile()))
-check(#planTwoDecals.groups == groupCountBefore + 1,
-	"meshplan: a decal with a new texture adds exactly one new group")
-
 -- ============================================================
 -- SectorEditPicking2D (editor Phase 5): pure hit-testing against a live
 -- SectorDocument (no compile needed — sector/vertex/edge picking must work

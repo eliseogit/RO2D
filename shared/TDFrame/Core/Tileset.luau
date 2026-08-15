@@ -1,0 +1,360 @@
+-- Tileset: pure atlas math for the surface-painting system — resolves a
+-- (tileset, tileKey) pair into either an exact pixel rectangle or a normalized
+-- UV rectangle, and converts between world px and grid cells.
+--
+-- No Roblox APIs and no Roblox datatypes anywhere in this module (in
+-- particular NOT Vector2, which Config/Sprites.luau uses for its sheet
+-- frameSize): every value in and out is a plain number, so the whole thing runs
+-- under the luau CLI in tests/sector-smoke.sh with no new global shim. Same
+-- headless-testable discipline as SectorGeometry/SectorEditPicking2D.
+--
+-- TWO RECT FLAVORS, deliberately not interchangeable:
+--
+--   PixelRect  exact integer atlas pixels, NO inset. For ImageLabel's
+--              ImageRectOffset/ImageRectSize (top-down editor + gameplay
+--              raster) and for the CPU blit in SectorTopDown.buildRaster.
+--              These are discrete pixel operations — insetting would hand the
+--              blit a 15px source for a 16px tile and shear the output.
+--
+--   UVRect     normalized 0..1 corners, inset by HALF A TEXEL. For
+--              EditableMesh UVs (SectorMeshBuilder). The GPU samples
+--              bilinearly, so a UV exactly on the tile's boundary blends in
+--              the neighbouring atlas entry's texels — the classic atlas
+--              bleed. Half a texel is the standard inset that keeps every
+--              sample strictly inside the intended tile. This is a mitigation,
+--              not a cure: atlases should also ship with 1-2px gutters.
+--
+-- Do not "simplify" these into one function. The bleed fix is required for one
+-- and harmful to the other.
+--
+-- WHY SUBDIVISION MAKES ATLASES SAFE AT ALL: today's flat UVs are unbounded
+-- planar map coordinates (SectorMeshBuilder emits t[1]/TILE_PX, so a vertex at
+-- map x=512 gets u=32) and rely on the sampler WRAPPING a whole texture. An
+-- atlas cannot survive that — u=32 wraps to the same texel as u=0, i.e. some
+-- arbitrary other tile. The painted-cell pipeline never asks a UV to wrap:
+-- each emitted triangle lies inside exactly one cell, so its UVs are generated
+-- directly into that tile's rect and never leave it. Wrapping is avoided
+-- structurally rather than clamped after the fact.
+--
+-- CORNER ORDER: UVRect returns 4 corners matching a cell quad's own corner
+-- order in MAP space, y increasing south:
+--     1 = (x0, y0) top-left      2 = (x1, y0) top-right
+--     3 = (x1, y1) bottom-right  4 = (x0, y1) bottom-left
+-- A consumer assigns corner i to vertex i with no further bookkeeping — the
+-- same "permute the corner list, don't branch" shape SectorGeometry's
+-- DECAL_LOCAL_CORNERS already uses. v=0 is the TOP of the source image, per
+-- the convention DecalQuad established and the user confirmed in Studio.
+local Tilesets = require(script.Parent.Parent.Config.Tilesets)
+
+local Tileset = {}
+
+-- Matches the engine's TILE_PX (SectorMeshBuilder/SectorTopDown) and
+-- SectorEditOverlay.BASE_GRID, so an undeclared tile size lines up with every
+-- existing grid in the editor.
+Tileset.DEFAULT_TILE_PX = 16
+
+-- Half a source texel, in atlas pixels. See the header's UVRect note.
+local UV_INSET_PX = 0.5
+
+function Tileset.Get(setName: string?)
+	if not setName then return nil end
+	return Tilesets[setName]
+end
+
+-- (tileW, tileH): the size of one tile IN THE ATLAS IMAGE, in source pixels.
+-- Drives PixelRect/UVRect only.
+function Tileset.TileSize(set): (number, number)
+	return set.tileW or Tileset.DEFAULT_TILE_PX, set.tileH or Tileset.DEFAULT_TILE_PX
+end
+
+-- (cellW, cellH): the size of one painted cell IN THE WORLD, in world px.
+-- Drives WorldToCell/CellBounds/CellCenter/CellRange only.
+--
+-- Separate from TileSize because the two coincide only for a 1:1 atlas. Roblox
+-- exposes NO texture-filtering control on any 3-D surface (verified against the
+-- API: MeshPart, SurfaceAppearance, Texture and Decal all lack ResampleMode —
+-- it exists only on GUI ImageLabel/ImageButton, which is why the top-down view
+-- can be crisp and first person cannot). The standard remedy for pixel art is
+-- to upscale the SOURCE atlas with nearest-neighbour so bilinear magnification
+-- has far less to smear.
+--
+-- That remedy must not move the world. If `cellW` didn't exist, re-exporting a
+-- 16px atlas at 4x would mean tileW = 64, which would silently quadruple every
+-- painted cell's footprint and shift every map already painted. With the two
+-- split, an upscale is `tileW = 64, cellW = 16` and nothing in the world moves.
+--
+-- Defaults to TileSize, so every tileset authored before this existed — and
+-- every ordinary 1:1 atlas — behaves exactly as it did.
+function Tileset.CellSize(set): (number, number)
+	local tw, th = Tileset.TileSize(set)
+	return set.cellW or tw, set.cellH or th
+end
+
+-- Grid extent DERIVED from the atlas dimensions rather than stored on the
+-- tileset — see Config/Tilesets.luau's header on why there is no cols/rows
+-- field to fall out of sync. A partial trailing column/row is simply not
+-- addressable.
+function Tileset.Grid(set): (number, number)
+	local tw, th = Tileset.TileSize(set)
+	return math.floor((set.imageW or 0) / tw), math.floor((set.imageH or 0) / th)
+end
+
+-- True when this tileset has no usable artwork yet: no image, an empty id, or
+-- one of the "YOUR_..._HERE" template ids Config/Sprites.luau established for
+-- unfinished entries. Painting against a placeholder is legal by design (block
+-- out the level first, draw the art later); it is the RENDERER's job to
+-- substitute a checker, which is why this module only reports the fact and
+-- generates nothing — a generated image would need Roblox APIs and would cost
+-- this module its headless-testable character.
+function Tileset.IsPlaceholder(set): boolean
+	local img = set.image
+	if type(img) ~= "string" or img == "" then return true end
+	return string.find(img, "YOUR_", 1, true) ~= nil
+end
+
+-- Stand-in colour for a tile whose atlas has no artwork yet, as PLAIN h,s,v
+-- numbers in 0..1 — not a Color3, which would be a Roblox datatype and would
+-- cost this module its headless-testable character (see the header). Callers
+-- build Color3.fromHSV from it.
+--
+-- Hashed from the tile key so a placeholder tile is the same colour in the
+-- palette, the editor overlay and the gameplay raster, and stays that colour
+-- across sessions — blocking out a level needs tiles to be TELLABLE APART, and
+-- one flat grey for everything would defeat the whole point of painting before
+-- the art exists.
+function Tileset.PlaceholderHSV(tileKey: string): (number, number, number)
+	local h = 0
+	for i = 1, #tileKey do
+		h = (h * 31 + string.byte(tileKey, i)) % 360
+	end
+	return h / 360, 0.45, 0.85
+end
+
+-- AUTO-GRID keys: "r<row>c<col>", 0-based, e.g. "r0c0", "r9c15". A tileset with
+-- `autoGrid = true` makes every cell of its atlas addressable without naming
+-- them one by one — a 256x160 sheet of 16px tiles is 160 cells, and hand-
+-- authoring 160 config entries to paint with any of them is not a workflow.
+--
+-- Deliberately NOT zero-padded. Padding would make sorting trivial but ties the
+-- key to the atlas's current dimensions, so growing a 10-row sheet to 100 rows
+-- would silently invalidate every painted cell. Unpadded keys stay valid
+-- forever; TileKeys sorts them numerically instead (see below).
+local AUTO_PATTERN = "^r(%d+)c(%d+)$"
+
+function Tileset.AutoKey(col: number, row: number): string
+	return "r" .. row .. "c" .. col
+end
+
+-- Resolves a tile key to its { col, row } definition — an explicit `tiles`
+-- entry if there is one, otherwise an auto-grid cell when the tileset opted in.
+-- Explicit entries WIN, so a sheet can carry friendly aliases ("grass_edge_n")
+-- for the cells that earn a name while the rest stay addressable by position.
+function Tileset.TileDef(set, tileKey: string?)
+	if not tileKey then return nil end
+	local explicit = set.tiles and set.tiles[tileKey]
+	if explicit then return explicit end
+	if not set.autoGrid then return nil end
+	local row, col = string.match(tileKey, AUTO_PATTERN)
+	if not row then return nil end
+	col, row = tonumber(col), tonumber(row)
+	local cols, rows = Tileset.Grid(set)
+	if col >= cols or row >= rows then return nil end
+	return { col = col, row = row }
+end
+
+-- Sorted tile keys — deterministic palette ordering, and deterministic test
+-- expectations. pairs() order over the tiles table is not stable.
+--
+-- Auto-grid keys sort by (row, col) NUMERICALLY, so the palette reads in the
+-- atlas's own reading order. A plain string sort would put "r0c10" before
+-- "r0c2", scattering the sheet.
+function Tileset.TileKeys(set): { string }
+	local keys, claimed = {}, {}
+	for k, def in pairs(set.tiles or {}) do
+		keys[#keys + 1] = k
+		-- A named entry CLAIMS its cell, so the same tile is not also listed
+		-- under its positional key — one cell, one palette entry, named if it
+		-- has earned a name. The positional key still RESOLVES (see TileDef):
+		-- suppressing it from the listing must not orphan cells already painted
+		-- with it before the alias existed.
+		if type(def) == "table" and type(def.col) == "number" and type(def.row) == "number" then
+			claimed[Tileset.AutoKey(def.col, def.row)] = true
+		end
+	end
+	if set.autoGrid then
+		local cols, rows = Tileset.Grid(set)
+		for row = 0, rows - 1 do
+			for col = 0, cols - 1 do
+				local k = Tileset.AutoKey(col, row)
+				if not claimed[k] and not (set.tiles and set.tiles[k]) then
+					keys[#keys + 1] = k
+				end
+			end
+		end
+	end
+	table.sort(keys, function(a, b)
+		local ar, ac = string.match(a, AUTO_PATTERN)
+		local br, bc = string.match(b, AUTO_PATTERN)
+		-- Named aliases sort first, alphabetically; auto cells follow in
+		-- reading order, so hand-named tiles stay at the top of the palette.
+		if ar and br then
+			ar, ac, br, bc = tonumber(ar), tonumber(ac), tonumber(br), tonumber(bc)
+			if ar ~= br then return ar < br end
+			return ac < bc
+		end
+		if ar then return false end
+		if br then return true end
+		return a < b
+	end)
+	return keys
+end
+
+-- ok, { errorStrings }. Structural only — it cannot tell whether the asset id
+-- resolves to a real image, and deliberately does NOT treat a placeholder as an
+-- error (see IsPlaceholder). Called by the palette at open time so a
+-- mis-authored tileset reports as a readable list instead of failing later as
+-- an arithmetic error deep in the raster.
+function Tileset.Validate(set, setName: string?): (boolean, { string })
+	local label = setName or "?"
+	local errs = {}
+	local function bad(fmt, ...)
+		errs[#errs + 1] = string.format("[Tileset:%s] " .. fmt, label, ...)
+	end
+
+	if type(set) ~= "table" then
+		return false, { string.format("[Tileset:%s] not a table", label) }
+	end
+
+	local tw, th = Tileset.TileSize(set)
+	if type(tw) ~= "number" or tw <= 0 or type(th) ~= "number" or th <= 0 then
+		bad("tileW/tileH must be positive numbers (got %s, %s)", tostring(tw), tostring(th))
+	end
+	if type(set.imageW) ~= "number" or set.imageW <= 0
+		or type(set.imageH) ~= "number" or set.imageH <= 0 then
+		bad("imageW/imageH must be positive numbers (got %s, %s)",
+			tostring(set.imageW), tostring(set.imageH))
+	end
+
+	-- Bail before the per-tile range checks if the grid itself is unusable —
+	-- otherwise every tile reports a bogus out-of-range error on top of the
+	-- real one.
+	if #errs > 0 then
+		return false, errs
+	end
+
+	local cols, rows = Tileset.Grid(set)
+	if cols < 1 or rows < 1 then
+		bad("atlas %dx%d is smaller than one %dx%d tile", set.imageW, set.imageH, tw, th)
+	end
+	-- autoGrid makes every cell addressable, so an empty `tiles` table is fine
+	-- there; only a set with neither named tiles nor autoGrid has nothing to
+	-- paint with. Auto cells need no range check — TileDef derives them from
+	-- the grid and rejects out-of-range keys by construction.
+	local named = type(set.tiles) == "table" and next(set.tiles) ~= nil
+	if not named and not set.autoGrid then
+		bad("has no tiles and no autoGrid")
+	elseif named then
+		for key, t in pairs(set.tiles) do
+			if type(t) ~= "table" or type(t.col) ~= "number" or type(t.row) ~= "number" then
+				bad("tile %q needs numeric col/row", key)
+			elseif t.col < 0 or t.col >= cols or t.row < 0 or t.row >= rows then
+				bad("tile %q at (col %s, row %s) is outside the %dx%d grid",
+					key, tostring(t.col), tostring(t.row), cols, rows)
+			end
+		end
+	end
+
+	return #errs == 0, errs
+end
+
+-- Exact atlas pixel rect (x, y, w, h), or nil for an unknown tile key. No
+-- inset — see the header.
+function Tileset.PixelRect(set, tileKey: string?): (number?, number?, number?, number?)
+	local t = Tileset.TileDef(set, tileKey)
+	if not t then return nil end
+	local tw, th = Tileset.TileSize(set)
+	return t.col * tw, t.row * th, tw, th
+end
+
+-- Mirror a corner list horizontally / vertically in TEXEL space: the quad's
+-- left vertices come to sample the tile's right texels, and vice versa.
+local function mirrorX(c) return { c[2], c[1], c[4], c[3] } end
+local function mirrorY(c) return { c[4], c[3], c[2], c[1] } end
+
+-- Rotate the ART clockwise by k quarter-turns, which is a right-shift of the
+-- corner list: after one turn the quad's top-left vertex shows what used to be
+-- the tile's bottom-left texel.
+local function rotate(c, k)
+	if k == 0 then return c end
+	local out = table.create(4)
+	for i = 1, 4 do
+		out[i] = c[((i - 1 - k) % 4) + 1]
+	end
+	return out
+end
+
+-- Normalized, half-texel-inset UV corners for one tile, as
+-- { {u,v}, {u,v}, {u,v}, {u,v} } in the corner order documented in the header.
+-- Returns nil for an unknown tile key.
+--
+-- rotation is in DEGREES clockwise and is floored to a quarter turn (the paint
+-- UI only ever produces multiples of 90; a stray 45 degrades to 0 rather than
+-- producing a sheared, unrenderable mapping). Flips are applied BEFORE the
+-- rotation, so "flipX then rotate 90" and "rotate 90 then flipX" are different
+-- results and this module commits to the former — the order a tile editor
+-- conventionally uses.
+function Tileset.UVRect(set, tileKey: string?, rotation: number?, flipX: boolean?, flipY: boolean?)
+	local px, py, pw, ph = Tileset.PixelRect(set, tileKey)
+	if not px then return nil end
+
+	local iw, ih = set.imageW, set.imageH
+	local u0 = (px + UV_INSET_PX) / iw
+	local u1 = (px + pw - UV_INSET_PX) / iw
+	local v0 = (py + UV_INSET_PX) / ih
+	local v1 = (py + ph - UV_INSET_PX) / ih
+
+	local corners = { { u0, v0 }, { u1, v0 }, { u1, v1 }, { u0, v1 } }
+	if flipX then corners = mirrorX(corners) end
+	if flipY then corners = mirrorY(corners) end
+	return rotate(corners, math.floor((rotation or 0) / 90) % 4)
+end
+
+-- World px -> 0-based grid cell. Uses floor, so negative world coordinates
+-- (legal — map bounds are authored, not clamped to the origin) land on
+-- negative cell indices rather than folding onto positive ones.
+function Tileset.WorldToCell(set, wx: number, wy: number): (number, number)
+	local tw, th = Tileset.CellSize(set)
+	return math.floor(wx / tw), math.floor(wy / th)
+end
+
+-- Grid cell -> world px bounds (x0, y0, x1, y1); x1/y1 are exclusive, matching
+-- WorldToCell's floor.
+function Tileset.CellBounds(set, cx: number, cy: number): (number, number, number, number)
+	local tw, th = Tileset.CellSize(set)
+	local x0, y0 = cx * tw, cy * th
+	return x0, y0, x0 + tw, y0 + th
+end
+
+-- Inclusive range of cell columns (or rows) touching the inclusive world-px
+-- span [a, b]. Returns two numbers and allocates nothing: this is called once
+-- per scanline inside SectorTopDown's raster inner loop, where returning a
+-- table would allocate per pixel row of every painted sector.
+--
+-- The pairing with CellBounds is the property that matters and the one that is
+-- easy to get subtly wrong: iterating cxA..cxB and clamping each cell's bounds
+-- to the span must cover every pixel of [a, b] EXACTLY once — no gap at a cell
+-- boundary, no doubled pixel where two cells meet.
+function Tileset.CellRange(set, a: number, b: number): (number, number)
+	local tw = Tileset.CellSize(set)
+	return math.floor(a / tw), math.floor(b / tw)
+end
+
+-- World px center of a cell — the point paint-clipping tests against
+-- SectorEditPicking2D.SectorAt, so a cell is owned by the sector under its
+-- MIDDLE rather than under whichever corner happened to be sampled.
+function Tileset.CellCenter(set, cx: number, cy: number): (number, number)
+	local tw, th = Tileset.CellSize(set)
+	return cx * tw + tw / 2, cy * th + th / 2
+end
+
+return Tileset

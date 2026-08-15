@@ -1,6 +1,7 @@
 local SectorDocument = require(script.Parent.Parent.Core.SectorDocument)
 
 local B = SectorDocument.new("SectorGauntlet")
+B:SetMusic("music_theme_a")
 B:Sector({
 	ceilTex = "rbxassetid://92767799073559",
 	ceilZ = 48,
