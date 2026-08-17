@@ -306,6 +306,53 @@ function SectorEditPicking2D.SectorAt(doc, wx: number, wy: number)
 	return nil
 end
 
+-- The sector a world point belongs to for PURPOSES OF ANCHORING: the sector
+-- containing it if there is one, otherwise the sector owning the nearest
+-- boundary edge. Never nil unless the document has no sectors at all.
+--
+-- Surface painting uses it for UNCLIPPED cells, which may legitimately sit over
+-- open void: such a cell still needs a sector to borrow a floor height and a
+-- light level from, and "the room it is nearest to" is both what an author
+-- means by painting just outside a wall and, crucially, STABLE — paint and
+-- erase must resolve the same void point to the same cell, or art would become
+-- unerasable.
+--
+-- Determinism is guarded TWICE, on purpose. The scan walks SectorOrder() — an
+-- array — rather than pairs() over the id-keyed sector table, so iteration order
+-- is fixed rather than left to the hash layout; and an exact distance tie then
+-- resolves to the lowest sectorId, so the answer does not depend on iteration
+-- order even if that array is ever reordered. Either alone would be enough
+-- today; together the result is a property of the geometry and nothing else,
+-- which is what "paint and erase resolve the same cell" actually needs.
+function SectorEditPicking2D.AnchorSectorAt(doc, wx: number, wy: number): number?
+	local inside = SectorEditPicking2D.SectorAt(doc, wx, wy)
+	if inside then return inside end
+
+	local vertices = doc:Vertices()
+	local bestId, bestDist2 = nil, nil
+	local function scanLoop(sectorId, loop)
+		local n = #loop
+		for i = 1, n do
+			local v1 = vertices[loop[i]]
+			local v2 = vertices[loop[i % n + 1]]
+			local d2 = pointSegmentDist2(wx, wy, v1.x, v1.y, v2.x, v2.y)
+			if not bestDist2 or d2 < bestDist2 or (d2 == bestDist2 and sectorId < bestId) then
+				bestId, bestDist2 = sectorId, d2
+			end
+		end
+	end
+	for _, sectorId in ipairs(doc:SectorOrder()) do
+		local sec = doc:GetSector(sectorId)
+		if sec then
+			scanLoop(sectorId, sec.loop)
+			for _, hloop in ipairs(sec.holes or {}) do
+				scanLoop(sectorId, hloop)
+			end
+		end
+	end
+	return bestId
+end
+
 -- Signed area x2 of triangle (a,b,c) — positive/negative/zero tells which
 -- side c is on relative to directed edge a->b. Shared by pointInTriangle.
 local function cross2(ax, ay, bx, by, cx, cy)

@@ -1375,6 +1375,193 @@ do
 end
 
 -- ============================================================
+-- Unclipped cells (surface painting): detail that hangs PAST a sector edge, or
+-- sits over open void entirely.
+--
+-- The default clip is right for flooring and wrong for decoration — a cliff lip
+-- or a grass tuft straddling a wall gets sliced in half mid-tile. `unclipped`
+-- renders the cell whole and lets it be painted where no sector reaches; the
+-- cell's sector then supplies only a height and a light to draw it at.
+--
+-- Backward compatibility is the load-bearing property here: the flag is absent
+-- on every cell painted before it existed, and absent must mean exactly today's
+-- behaviour.
+-- ============================================================
+do
+	local run = function()
+		local SET = {
+			image = "rbxassetid://loose", imageW = 64, imageH = 64,
+			tiles = { a = { col = 0, row = 0 } },
+		}
+		-- 60x64 room, 16px cells. Cell (3,0) spans x 48..64 and so STRADDLES the
+		-- x=60 wall (centre 56 is inside); cell (4,0) spans 64..80 and is outside
+		-- entirely. Deliberately not a multiple of the cell size — a wall that
+		-- lands on a cell boundary would hide exactly the bug this guards.
+		local doc = SectorDocument.new("Loose")
+		local s = doc:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {60,0}, {60,64}, {0,64} } })
+
+		-- --- Anchoring: a void point still resolves, stably ---
+		check(SectorEditPicking2D.AnchorSectorAt(doc, 30, 30) == s,
+			"loose: a point inside a sector anchors to that sector")
+		check(SectorEditPicking2D.AnchorSectorAt(doc, 200, 30) == s,
+			"loose: a point over open void anchors to the NEAREST sector, not nil")
+		check(SectorEditPicking2D.AnchorSectorAt(doc, 200, 30)
+				== SectorEditPicking2D.AnchorSectorAt(doc, 200, 30),
+			"loose: anchoring is stable, so paint and erase resolve the same cell")
+		check(SectorEditPicking2D.SectorAt(doc, 200, 30) == nil,
+			"loose: the plain containment test still reports void as void")
+		-- FOUR rooms placed symmetrically around a gap, all exactly equidistant
+		-- from its centre — so which one wins is decided purely by the tie rule.
+		local far = SectorDocument.new("LooseTie")
+		local ids = {}
+		for _, o in ipairs({ {0,0}, {48,0}, {0,48}, {48,48} }) do
+			ids[#ids + 1] = far:Sector({ floorZ = 0, ceilZ = 16, floorTex = "f", wallTex = "w",
+				points = { {o[1],o[2]}, {o[1]+32,o[2]}, {o[1]+32,o[2]+32}, {o[1],o[2]+32} } })
+		end
+		local lowest = math.min(table.unpack(ids))
+		check(SectorEditPicking2D.AnchorSectorAt(far, 40, 40) == lowest,
+			"loose: an exact distance tie resolves to the lowest sector id")
+
+		-- ...and it must STILL be the lowest id when the scan meets them in the
+		-- opposite order. Asserted through a stub document that reverses
+		-- SectorOrder(), because the natural iteration order happens to agree
+		-- with id order — which means the real document alone cannot tell a
+		-- working tie-break from a missing one. Everything else delegates to the
+		-- real document, so only the ordering is under test.
+		local reversed = {}
+		for i = #ids, 1, -1 do
+			reversed[#reversed + 1] = ids[i]
+		end
+		local shuffled = {
+			SectorOrder = function() return reversed end,
+			Sectors     = function() return far:Sectors() end,
+			Vertices    = function() return far:Vertices() end,
+			GetSector   = function(_, id) return far:GetSector(id) end,
+		}
+		check(SectorEditPicking2D.AnchorSectorAt(shuffled, 40, 40) == lowest,
+			"loose: the tie still resolves to the lowest id when the sectors are scanned in reverse")
+
+		-- Containment must WIN over nearest-edge, not merely agree with it. The
+		-- two only ever disagree next to a shared wall, where both rooms have an
+		-- edge at the same place and the distance ties — so a point just inside
+		-- the HIGHER-id room resolves to the lower one unless containment is
+		-- checked first.
+		local adj = SectorDocument.new("LooseAdjacent")
+		local roomA = adj:Sector({ floorZ = 0, ceilZ = 16, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+		local roomB = adj:Sector({ floorZ = 0, ceilZ = 16, floorTex = "f", wallTex = "w",
+			points = { {64,0}, {128,0}, {128,64}, {64,64} } })
+		check(roomB > roomA, "loose: the adjacency fixture's second room really does have the higher id")
+		check(SectorEditPicking2D.AnchorSectorAt(adj, 66, 32) == roomB,
+			"loose: a point INSIDE a room anchors to that room even when a neighbour's wall is just as close")
+		check(SectorEditPicking2D.AnchorSectorAt(adj, 62, 32) == roomA,
+			"loose: and symmetrically from the other side of the same wall")
+
+		check(SectorEditPicking2D.AnchorSectorAt(SectorDocument.new("Empty"), 0, 0) == nil,
+			"loose: a document with no sectors anchors to nothing")
+
+		-- --- Storage: absent unless asked for ---
+		doc:PaintFloorTile(s, 0, 0, { set = "fixture", tile = "a" })
+		check(doc:GetFloorTile(s, 0, 0).unclipped == nil,
+			"loose: an ordinary cell stores no unclipped field at all")
+		doc:PaintFloorTile(s, 1, 0, { set = "fixture", tile = "a", unclipped = false })
+		check(doc:GetFloorTile(s, 1, 0).unclipped == nil,
+			"loose: an explicit false normalizes away, so exports don't churn")
+		doc:PaintFloorTile(s, 4, 0, { set = "fixture", tile = "a", unclipped = true })
+		check(doc:GetFloorTile(s, 4, 0).unclipped == true, "loose: the flag round-trips when set")
+
+		-- --- Orphan policy: an unclipped cell is outside ON PURPOSE ---
+		local sectorAt = function(x, y) return SectorEditPicking2D.SectorAt(doc, x, y) end
+		local getSet = function(n) return n == "fixture" and SET or nil end
+		check(#doc:ValidateTiles(sectorAt, getSet) == 0,
+			"loose: a cell painted over void is not reported as an orphan when it is unclipped")
+		doc:PaintFloorTile(s, 5, 0, { set = "fixture", tile = "a" })  -- clipped, over void
+		check(#doc:ValidateTiles(sectorAt, getSet) == 1,
+			"loose: a CLIPPED cell in the same place still is an orphan — the flag is what changes it")
+		doc:EraseFloorTile(s, 5, 0)
+
+		-- --- Mesh: whole cell vs cut cell ---
+		local function areaOf(plan)
+			local a = 0
+			for _, g in ipairs(plan.groups) do
+				if g.tex == SET.image then
+					for _, tri in ipairs(g.tris) do
+						local p, q, r = g.verts[tri[1]], g.verts[tri[2]], g.verts[tri[3]]
+						-- Studs back to world px: SCALE 0.25, so area scales by 16.
+						a += math.abs((q[1]-p[1]) * (r[3]-p[3]) - (q[3]-p[3]) * (r[1]-p[1])) / 2 * 16
+					end
+				end
+			end
+			return a
+		end
+		local function planFor(d)
+			local realGet = Tileset.Get
+			Tileset.Get = function(n) return n == "fixture" and SET or nil end
+			local p = SectorMeshBuilder.BuildPlan(SectorMap.new(d:Compile()))
+			Tileset.Get = realGet
+			return p
+		end
+
+		-- Cell (4,0) is entirely over void. Unclipped it is a whole 16x16.
+		local void = SectorDocument.new("LooseVoid")
+		local vs = void:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {60,0}, {60,64}, {0,64} } })
+		void:PaintFloorTile(vs, 4, 0, { set = "fixture", tile = "a", unclipped = true })
+		local voidPlan = planFor(void)
+		check(math.abs(areaOf(voidPlan) - 256) < 1,
+			"loose: an unclipped cell over void renders its whole 16x16 square")
+		local voidGroup
+		for _, g in ipairs(voidPlan.groups) do
+			if g.tex == SET.image then voidGroup = g end
+		end
+		check(voidGroup ~= nil and #voidGroup.tris == 2,
+			"loose: it is two triangles, like every other quad here")
+		-- Positioned where it was painted (x 64..80 world px = 16..20 studs) and
+		-- at its ANCHOR sector's floor, not at some default height.
+		local xMin, xMax, yWrong = math.huge, -math.huge, 0
+		for _, v in ipairs(voidGroup and voidGroup.verts or {}) do
+			xMin, xMax = math.min(xMin, v[1]), math.max(xMax, v[1])
+			if v[2] <= 50 or v[2] > 50.1 then yWrong += 1 end  -- Y_OFFSET 50 + floorZ 0
+		end
+		check(xMin == 16 and xMax == 20,
+			"loose: the cell renders at the coordinates it was painted at, not clamped to the sector")
+		check(yWrong == 0, "loose: it sits at its anchor sector's floor height")
+
+		-- The SAME cell without the flag renders nothing — the clip is genuinely
+		-- what is being bypassed, not some other difference.
+		local clipped = SectorDocument.new("LooseClipped")
+		local cs = clipped:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {60,0}, {60,64}, {0,64} } })
+		clipped:PaintFloorTile(cs, 4, 0, { set = "fixture", tile = "a" })
+		check(areaOf(planFor(clipped)) < 1,
+			"loose: the same cell WITHOUT the flag is clipped away to nothing, as before")
+
+		-- And a cell straddling the wall: cut to 192 sq px clipped (x 48..60 of
+		-- 48..64), whole at 256 unclipped.
+		local edgeCut = SectorDocument.new("LooseCut")
+		local es = edgeCut:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+			points = { {0,0}, {60,0}, {60,64}, {0,64} } })
+		edgeCut:PaintFloorTile(es, 3, 0, { set = "fixture", tile = "a" })
+		check(math.abs(areaOf(planFor(edgeCut)) - 192) < 1,
+			"loose: a boundary cell is still sliced at the wall by default")
+		edgeCut:PaintFloorTile(es, 3, 0, { set = "fixture", tile = "a", unclipped = true })
+		check(math.abs(areaOf(planFor(edgeCut)) - 256) < 1,
+			"loose: the same boundary cell renders WHOLE once unclipped — the point of the feature")
+
+		-- Ceilings get it too; walls do not (a wall cell clips to its quad, which
+		-- is a different question, and is left alone deliberately).
+		local ceil = SectorDocument.new("LooseCeil")
+		local ls = ceil:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", ceilTex = "c", wallTex = "w",
+			points = { {0,0}, {60,0}, {60,64}, {0,64} } })
+		ceil:PaintCeilingTile(ls, 4, 0, { set = "fixture", tile = "a", unclipped = true })
+		check(math.abs(areaOf(planFor(ceil)) - 256) < 1,
+			"loose: ceilings honour the flag the same way floors do")
+	end
+	run()
+end
+
+-- ============================================================
 -- Wall tiles (surface painting, stage 6b), part 1: addressing and storage.
 --
 -- A wall cell cannot use the global (cx, cy) scheme the flat layers do — a wall

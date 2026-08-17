@@ -62,6 +62,7 @@ doc:PaintFloorTile(sid, 1, 0, { set = "interior", tile = "wood_v" })
 -- `part` (which of a linedef's quads) and an explicit holeIndex, whose ABSENCE
 -- on the outer-loop cell has to survive too — a nil that came back as 0 would
 -- silently re-address the cell onto a hole loop.
+doc:PaintFloorTile(sid, 4, 1, { set = "interior", tile = "wood_h", unclipped = true })
 doc:PaintCeilingTile(sid, 2, 0, { set = "interior", tile = "stone_rough", flipY = true })
 doc:PaintCeilingTile(sid, 0, 0, { set = "interior", tile = "floor_tiled", rot = 0 })
 doc:PaintWallTile(sid, nil, 2, "mid", 1, 0, { set = "interior", tile = "wood_h", rot = 180 })
@@ -123,7 +124,11 @@ check(#RoundTripData.sounds == 1 and RoundTripData.sounds[1].sound == "test_loop
 check(RoundTripData.music == "music_theme_a", "roundtrip: the per-map music key survives Serialize()")
 
 local tiles = RoundTripData.surfaceTiles and RoundTripData.surfaceTiles.floor
-check(tiles ~= nil and #tiles == 3, "roundtrip: painted floor tiles survive Serialize()")
+check(tiles ~= nil and #tiles == 4, "roundtrip: painted floor tiles survive Serialize()")
+check(tiles and tiles[4].unclipped == true and tiles[4].cx == 4,
+	"roundtrip: the unclipped flag survives a real reload")
+check(tiles and tiles[1].unclipped == nil,
+	"roundtrip: ordinary cells still carry no unclipped field, so old maps re-export unchanged")
 check(tiles and tiles[1].cx == 0 and tiles[1].cy == 0
 	and tiles[2].cx == 1 and tiles[3].cx == 3,
 	"roundtrip: tiles come back in (sectorId, cy, cx) order regardless of paint order")
@@ -140,7 +145,7 @@ check(ceil and ceil[1].cx == 0 and ceil[2].cx == 2,
 	"roundtrip: ceiling tiles come back sorted, independently of the floor layer")
 check(ceil and ceil[2].flipY == true and ceil[1].rot == nil,
 	"roundtrip: ceiling orientation survives, and its defaults still normalize away")
-check(#tiles == 3 and #ceil == 2,
+check(#tiles == 4 and #ceil == 2,
 	"roundtrip: the two flat layers stay separate through a real reload, not merged")
 
 local walls = RoundTripData.surfaceTiles and RoundTripData.surfaceTiles.wall

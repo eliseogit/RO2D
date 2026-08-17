@@ -149,6 +149,21 @@ local function shadedCopy(tex, shade, cache, keepAlpha)
 	return entry
 end
 
+-- Source-over blend of one PARTIALLY transparent texel onto the destination.
+-- Only the 0 < a < 255 case: both extremes are overwhelmingly the common ones
+-- and stay a single inline read/write at each call site, so the per-pixel hot
+-- path keeps its cost. Shared so the clipped and unclipped tile passes cannot
+-- drift apart on how a tile's soft edge composites.
+local function blendTexel(dst, dO, src, so, a)
+	local ia = 255 - a
+	buffer.writeu8(dst, dO,
+		(buffer.readu8(src, so) * a + buffer.readu8(dst, dO) * ia) // 255)
+	buffer.writeu8(dst, dO + 1,
+		(buffer.readu8(src, so + 1) * a + buffer.readu8(dst, dO + 1) * ia) // 255)
+	buffer.writeu8(dst, dO + 2,
+		(buffer.readu8(src, so + 2) * a + buffer.readu8(dst, dO + 2) * ia) // 255)
+end
+
 -- Solid-color pseudo-texture for fetch failures.
 local function solidTexture(color)
 	local buf = buffer.create(4)
@@ -201,34 +216,51 @@ local function buildRaster(self, map, gen)
 	-- overlapping the same pixel layer deterministically instead of by
 	-- pairs() order. Cells are indexed rows-then-columns to match the
 	-- scanline walk below.
+	--
+	-- UNCLIPPED cells are pulled OUT into a flat list instead: the clipped path
+	-- rides the sector's own scanline span, which by construction can never
+	-- reach a pixel outside the sector — exactly what an unclipped cell needs.
+	-- They get their own pass after every sector is drawn (see below).
 	local tileGroups = {}
+	local looseCells = {}
 	do
 		local painted = map.data.surfaceTiles and map.data.surfaceTiles.floor
 		if painted then
 			local bySector = {}
+			local looseGroups = {}
 			for _, rec in ipairs(painted) do
 				local set = Tileset.Get(rec.set)
 				-- sectorIndex is resolved at Compile time (SectorDocument's
 				-- surfaceTilesPayload); a cell whose tileset was deleted from
 				-- the config is skipped rather than crashing the raster.
 				if rec.sectorIndex and set then
-					local per = bySector[rec.sectorIndex]
-					if not per then
-						per = {}
-						bySector[rec.sectorIndex] = per
+					if rec.unclipped then
+						local grp = looseGroups[rec.set]
+						if not grp then
+							local cw, ch = Tileset.CellSize(set)
+							grp = { setName = rec.set, set = set, cellW = cw, cellH = ch }
+							looseGroups[rec.set] = grp
+						end
+						looseCells[#looseCells + 1] = { rec = rec, grp = grp }
+					else
+						local per = bySector[rec.sectorIndex]
+						if not per then
+							per = {}
+							bySector[rec.sectorIndex] = per
+						end
+						local grp = per[rec.set]
+						if not grp then
+							local cw, ch = Tileset.CellSize(set)  -- WORLD px, not atlas px
+							grp = { setName = rec.set, set = set, cellW = cw, cellH = ch, rows = {} }
+							per[rec.set] = grp
+						end
+						local row = grp.rows[rec.cy]
+						if not row then
+							row = {}
+							grp.rows[rec.cy] = row
+						end
+						row[rec.cx] = rec
 					end
-					local grp = per[rec.set]
-					if not grp then
-						local cw, ch = Tileset.CellSize(set)  -- WORLD px, not atlas px
-						grp = { setName = rec.set, set = set, cellW = cw, cellH = ch, rows = {} }
-						per[rec.set] = grp
-					end
-					local row = grp.rows[rec.cy]
-					if not row then
-						row = {}
-						grp.rows[rec.cy] = row
-					end
-					row[rec.cx] = rec
 				end
 			end
 			for si, per in pairs(bySector) do
@@ -239,6 +271,14 @@ local function buildRaster(self, map, gen)
 				table.sort(list, function(a, b) return a.setName < b.setName end)
 				tileGroups[si] = list
 			end
+			-- Tileset name first for the same reason the clipped groups sort by
+			-- it — two sets overlapping the same pixel must layer the same way
+			-- every build, not in pairs() order.
+			table.sort(looseCells, function(a, b)
+				if a.grp.setName ~= b.grp.setName then return a.grp.setName < b.grp.setName end
+				if a.rec.cy ~= b.rec.cy then return a.rec.cy < b.rec.cy end
+				return a.rec.cx < b.rec.cx
+			end)
 		end
 	end
 
@@ -407,19 +447,58 @@ local function buildRaster(self, map, gen)
 													if a == 255 then
 														buffer.writeu32(buf, dO, buffer.readu32(src.buf, so))
 													elseif a > 0 then
-														local ia = 255 - a
-														buffer.writeu8(buf, dO,
-															(buffer.readu8(src.buf, so) * a + buffer.readu8(buf, dO) * ia) // 255)
-														buffer.writeu8(buf, dO + 1,
-															(buffer.readu8(src.buf, so + 1) * a + buffer.readu8(buf, dO + 1) * ia) // 255)
-														buffer.writeu8(buf, dO + 2,
-															(buffer.readu8(src.buf, so + 2) * a + buffer.readu8(buf, dO + 2) * ia) // 255)
+														blendTexel(buf, dO, src.buf, so, a)
 													end
 													-- a == 0: leave the floor pixel entirely alone.
 												end
 											end
 										end
 									end
+								end
+							end
+						end
+					end
+				end
+			end
+
+			-- Unclipped cells, LAST: a whole cell rect blitted wherever it sits,
+			-- over the void fill and over any sector floor already drawn. This is
+			-- the pass that lets detail hang past a boundary — a cliff lip, a
+			-- grass tuft, an overgrown border — instead of being sliced at the
+			-- wall by the sector span above.
+			--
+			-- Drawn after every sector rather than interleaved with them so the
+			-- result does not depend on sector order: an overhanging cell always
+			-- wins against whatever it overhangs, which is the whole point of
+			-- having painted it there.
+			for _, entry in ipairs(looseCells) do
+				local rec, grp = entry.rec, entry.grp
+				local cellX0, cellY0 = rec.cx * grp.cellW, rec.cy * grp.cellH
+				local pxA = math.max(cellX0, x0) - x0
+				local pxB = math.min(cellX0 + grp.cellW - 1, x0 + w - 1) - x0
+				local pyA = math.max(cellY0, y0) - y0
+				local pyB = math.min(cellY0 + grp.cellH - 1, y0 + h - 1) - y0
+				if pxB >= pxA and pyB >= pyA then
+					-- Shaded by its ANCHOR sector, so an overhanging cell reads at
+					-- the same brightness as the floor it continues from.
+					local src = tileSource(grp, rec, shadeFor(rec.sectorIndex))
+					if src then
+						local kx, ky = src.tw / grp.cellW, src.th / grp.cellH
+						for py = pyA, pyB do
+							local vy = math.floor(((y0 + py) - cellY0) * ky)
+							if vy >= src.th then vy = src.th - 1 end
+							local srcRow = (src.ry + vy) * src.w
+							local rowOff = py * w * 4
+							for px = pxA, pxB do
+								local u = math.floor(((x0 + px) - cellX0) * kx)
+								if u >= src.tw then u = src.tw - 1 end
+								local so = (srcRow + src.rx + u) * 4
+								local a = buffer.readu8(src.buf, so + 3)
+								local dO = rowOff + px * 4
+								if a == 255 then
+									buffer.writeu32(buf, dO, buffer.readu32(src.buf, so))
+								elseif a > 0 then
+									blendTexel(buf, dO, src.buf, so, a)
 								end
 							end
 						end

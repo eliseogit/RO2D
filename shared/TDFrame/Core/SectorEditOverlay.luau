@@ -313,6 +313,11 @@ function SectorEditOverlay.new(canvas, topDown, onCommit)
 		-- 2-D clicks on that layer are no-ops with the hover hidden, and the
 		-- banner says why rather than leaving it to look broken.
 		_paintLayer = "floor",
+		-- Clip-to-sector off: cells render WHOLE and may be painted over open
+		-- void, for detail that is supposed to hang past a boundary. See
+		-- SetPaintUnclipped. Off by default, so every map painted before this
+		-- existed keeps its cut-at-the-wall look exactly.
+		_paintUnclipped = false,
 		-- rot/flip are carried through to PaintFloorTile and serialize
 		-- correctly, but nothing RENDERS them until the first-person atlas-UV
 		-- stage lands. No palette control is exposed for them yet on purpose:
@@ -430,14 +435,46 @@ function SectorEditOverlay:SetEyedropCallback(fn)
 	self._onEyedrop = fn
 end
 
--- Resolves a world point to (sectorId, cx, cy) for the ACTIVE tileset, or nil
--- when the point isn't over any sector.
+-- Whether the brush paints cells that render WHOLE instead of being cut to
+-- their sector's polygon — and, with it, whether the brush can reach cells that
+-- lie outside every sector. See SectorDocument:PaintSurfaceTile's `unclipped`
+-- note for what the flag means to the renderers.
+--
+-- Sticky for the whole editing session, not per stroke: turning it on is a
+-- decision about the KIND of work being done (decoration rather than flooring),
+-- and having to re-arm it every drag would make detail passes miserable.
+function SectorEditOverlay:SetPaintUnclipped(on: boolean)
+	local v = on and true or false
+	if v == self._paintUnclipped then return end
+	self._paintUnclipped = v
+	self._tileGen += 1  -- the hover and the void-cell affordance both change
+end
+
+function SectorEditOverlay:GetPaintUnclipped(): boolean
+	return self._paintUnclipped
+end
+
+function SectorEditOverlay:TogglePaintUnclipped(): boolean
+	self:SetPaintUnclipped(not self._paintUnclipped)
+	return self._paintUnclipped
+end
+
+-- Resolves a world point to (sectorId, cx, cy, set, outside) for the ACTIVE
+-- tileset, or nil when there is no tileset/document to resolve against.
 --
 -- Ownership is decided by the cell's CENTER, not by the clicked point: a click
 -- near a sector's edge would otherwise assign the cell to whichever sector the
 -- cursor happened to be a pixel inside, and the same cell could flip owners
 -- between two strokes. The center is stable for the whole cell, so a cell has
 -- exactly one owner no matter where inside it you click.
+--
+-- A center over open void still resolves — to the NEAREST sector, with
+-- `outside` true. That sector supplies the height and light an unclipped cell
+-- is drawn at; it is not a shape to cut the cell to. Resolution happens whether
+-- or not the unclipped brush is armed, deliberately: `_paintCell` refuses to
+-- CREATE an out-of-bounds cell unless it is, but ERASING one must work
+-- regardless, or art painted during a detail pass becomes unerasable the moment
+-- the toggle goes back off.
 function SectorEditOverlay:_cellAt(wx: number, wy: number)
 	-- Guarded rather than assumed: this runs from the FP per-frame stroke as
 	-- well as from 2-D clicks, and a throw here would take down the whole
@@ -448,8 +485,12 @@ function SectorEditOverlay:_cellAt(wx: number, wy: number)
 	local cx, cy = Tileset.WorldToCell(set, wx, wy)
 	local ccx, ccy = Tileset.CellCenter(set, cx, cy)
 	local sectorId = SectorEditPicking2D.SectorAt(self._doc, ccx, ccy)
-	if not sectorId then return nil end
-	return sectorId, cx, cy, set
+	if sectorId then
+		return sectorId, cx, cy, set, false
+	end
+	local anchor = SectorEditPicking2D.AnchorSectorAt(self._doc, ccx, ccy)
+	if not anchor then return nil end
+	return anchor, cx, cy, set, true
 end
 
 -- True when `cur` already holds exactly what the brush would write. Repainting
@@ -462,12 +503,18 @@ function SectorEditOverlay:_tileUnchanged(cur): boolean
 		and (cur.rot or 0) == self._paintRot
 		and (cur.flipX or false) == self._paintFlipX
 		and (cur.flipY or false) == self._paintFlipY
+		-- Included so re-painting an existing cell with the clip toggle FLIPPED
+		-- actually takes. Without it, dragging the unclipped brush across
+		-- already-painted flooring would silently do nothing — which reads as
+		-- the toggle being broken.
+		and (cur.unclipped or false) == self._paintUnclipped
 end
 
 function SectorEditOverlay:_brushDef()
 	return {
 		set = self._paintSet, tile = self._paintTile,
 		rot = self._paintRot, flipX = self._paintFlipX, flipY = self._paintFlipY,
+		unclipped = self._paintUnclipped,
 	}
 end
 
@@ -477,7 +524,7 @@ end
 function SectorEditOverlay:_paintCell(wx: number, wy: number, erase: boolean): boolean
 	local layer = self._paintLayer
 	if layer ~= "floor" and layer ~= "ceiling" then return false end
-	local sectorId, cx, cy = self:_cellAt(wx, wy)
+	local sectorId, cx, cy, _, outside = self:_cellAt(wx, wy)
 	if not sectorId then return false end
 	if erase then
 		local removed = self._doc:EraseSurfaceTile(layer, sectorId, cx, cy)
@@ -488,6 +535,10 @@ function SectorEditOverlay:_paintCell(wx: number, wy: number, erase: boolean): b
 		return removed
 	end
 	if not self._paintTile then return false end
+	-- A cell over open void only exists as an unclipped one — a clipped cell
+	-- there would be cut to a sector that does not cover it and render nothing
+	-- at all, which is a confusing way to spend a click.
+	if outside and not self._paintUnclipped then return false end
 	if self:_tileUnchanged(self._doc:GetSurfaceTile(layer, sectorId, cx, cy)) then
 		return false
 	end
@@ -1746,7 +1797,11 @@ function SectorEditOverlay:_drawTiles(camX, camY, zoom)
 			-- reason a large painted map stays affordable to pan around.
 			if x1 >= minX and x0 <= maxX and y1 >= minY and y0 <= maxY then
 				local ccx, ccy = Tileset.CellCenter(set, rec.cx, rec.cy)
-				if SectorEditPicking2D.SectorAt(self._doc, ccx, ccy) == rec.sectorId then
+				-- An UNCLIPPED cell is meant to sit outside its sector, so it
+				-- skips the containment test entirely. A clipped one that has
+				-- fallen outside is an orphan and stays hidden until the sector
+				-- covers it again (see ValidateTiles' "report, don't delete").
+				if rec.unclipped or SectorEditPicking2D.SectorAt(self._doc, ccx, ccy) == rec.sectorId then
 					local lk = rec.sectorId .. ":" .. rec.cx .. ":" .. rec.cy
 					local label = self._tileLabels[lk]
 					if not label then
@@ -1845,9 +1900,12 @@ function SectorEditOverlay:_drawPaintHover(camX, camY, zoom)
 	local ex, ey = SectorEditPicking2D.WorldToScreen(camX, camY, zoom, x1, y1)
 	hover.Position = scalePos(sx, sy)
 	hover.Size     = scaleSize(ex - sx, ey - sy)
-	local sectorId = self:_cellAt(wx, wy)
-	if not sectorId then
-		hover.BackgroundColor3 = Color3.fromRGB(110, 110, 120)  -- over void: no-op
+	local sectorId, _, _, _, outside = self:_cellAt(wx, wy)
+	-- Grey means "this click does nothing". Over void that is true only while
+	-- the clip toggle is ON — with it off, the cell is paintable and the hover
+	-- must say so, or the toggle looks broken exactly where it is meant to work.
+	if not sectorId or (outside and not self._paintUnclipped) then
+		hover.BackgroundColor3 = Color3.fromRGB(110, 110, 120)
 	elseif self._paintStroke and self._paintStroke.erase then
 		hover.BackgroundColor3 = Color3.fromRGB(230, 70, 70)
 	else

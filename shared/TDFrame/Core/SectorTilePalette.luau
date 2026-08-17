@@ -43,9 +43,9 @@ local FOOTER_H   = 34
 -- SectorEditOverlay:CyclePaintLayer — the overlay owns the state, this only
 -- displays it, so the two lists agreeing matters for the LABEL only.
 local LAYER_LABEL = {
-	floor   = "Layer: Floor",
-	ceiling = "Layer: Ceiling",
-	wall    = "Layer: Wall  (first-person only)",
+	floor   = "Floor",
+	ceiling = "Ceiling",
+	wall    = "Wall (FP only)",
 }
 
 local COL_BG      = Color3.fromRGB(25, 25, 30)
@@ -101,14 +101,15 @@ function SectorTilePalette.new(screenGui)
 	header.ZIndex                 = 71
 	header.Parent                 = frame
 
-	-- Layer switch. A button rather than a keybind-only affordance because the
-	-- layer changes what a click DOES, and an invisible mode is the kind of
-	-- thing an author discovers by painting a ceiling onto a floor. The L
-	-- keybind drives the same cycle.
+	-- Mode row: which SURFACE the brush writes to, and whether cells are cut to
+	-- their sector. Buttons rather than keybind-only affordances because both
+	-- change what a click DOES, and an invisible mode is the kind of thing an
+	-- author discovers by painting a ceiling onto a floor. `L` and `Shift+L`
+	-- drive the same two toggles.
 	local layerBtn = Instance.new("TextButton")
 	layerBtn.Name                   = "Layer"
 	layerBtn.Position               = UDim2.fromOffset(0, HEADER_H)
-	layerBtn.Size                   = UDim2.new(1, 0, 0, LAYER_H)
+	layerBtn.Size                   = UDim2.new(0.56, 0, 0, LAYER_H)
 	layerBtn.BackgroundColor3       = COL_HEADER
 	layerBtn.BackgroundTransparency = 0.35
 	layerBtn.BorderSizePixel        = 0
@@ -119,6 +120,26 @@ function SectorTilePalette.new(screenGui)
 	layerBtn.AutoButtonColor        = true
 	layerBtn.ZIndex                 = 71
 	layerBtn.Parent                 = frame
+
+	-- Clip toggle. Highlighted when OFF, not when on: "cells may hang past a
+	-- sector edge, and may be painted over void" is the unusual state and the
+	-- one worth noticing, since it is also the state in which a stray click
+	-- lands art out in the middle of nowhere.
+	local clipBtn = Instance.new("TextButton")
+	clipBtn.Name                   = "Clip"
+	clipBtn.AnchorPoint            = Vector2.new(1, 0)
+	clipBtn.Position               = UDim2.new(1, 0, 0, HEADER_H)
+	clipBtn.Size                   = UDim2.new(0.44, 0, 0, LAYER_H)
+	clipBtn.BackgroundColor3       = COL_HEADER
+	clipBtn.BackgroundTransparency = 0.35
+	clipBtn.BorderSizePixel        = 0
+	clipBtn.Font                   = Enum.Font.Gotham
+	clipBtn.TextSize               = 11
+	clipBtn.TextColor3             = COL_TEXT
+	clipBtn.Text                   = "Clip: on"
+	clipBtn.AutoButtonColor        = true
+	clipBtn.ZIndex                 = 71
+	clipBtn.Parent                 = frame
 
 	local grid = Instance.new("ScrollingFrame")
 	grid.Name                   = "Tiles"
@@ -160,6 +181,7 @@ function SectorTilePalette.new(screenGui)
 		_frame    = frame,
 		_header   = header,
 		_layerBtn = layerBtn,
+		_clipBtn  = clipBtn,
 		_grid     = grid,
 		_layout   = layout,
 		_footer   = footer,
@@ -168,12 +190,18 @@ function SectorTilePalette.new(screenGui)
 		_tileKey  = nil,   -- currently selected tile key
 		_onPick   = nil,   -- fn(setName, tileKey) — fired on a palette click
 		_onLayer  = nil,   -- fn() — fired when the layer button is clicked
+		_onClip   = nil,   -- fn() — fired when the clip button is clicked
 		_conns    = {},
 	}, SectorTilePalette)
 
 	table.insert(self._conns, layerBtn.MouseButton1Click:Connect(function()
 		if self._onLayer then
 			self._onLayer()
+		end
+	end))
+	table.insert(self._conns, clipBtn.MouseButton1Click:Connect(function()
+		if self._onClip then
+			self._onClip()
 		end
 	end))
 
@@ -212,6 +240,19 @@ end
 
 function SectorTilePalette:SetLayer(layer: string)
 	self._layerBtn.Text = LAYER_LABEL[layer] or LAYER_LABEL.floor
+end
+
+-- fn() — fired when the clip button is clicked. Same one-owner discipline as
+-- the layer callback: SectorEditOverlay holds the brush state, this only shows
+-- it, and the callback toggles the overlay which calls SetClip back.
+function SectorTilePalette:SetClipCallback(fn)
+	self._onClip = fn
+end
+
+function SectorTilePalette:SetClip(clipped: boolean)
+	self._clipBtn.Text            = if clipped then "Clip: on" else "Clip: OFF"
+	self._clipBtn.TextColor3      = if clipped then COL_TEXT else COL_SEL
+	self._clipBtn.BackgroundColor3 = if clipped then COL_HEADER else Color3.fromRGB(70, 58, 20)
 end
 
 function SectorTilePalette:GetSelection(): (string?, string?)

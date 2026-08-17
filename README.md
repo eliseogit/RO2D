@@ -58,13 +58,35 @@ inline the engine modules under tiny Roblox-global shims and run them under the
 [Luau CLI](https://github.com/luau-lang/luau) (`brew install luau`).
 
 ```sh
-sh tests/sector-smoke.sh              # ~310 assertions across the whole engine
+sh tests/sector-smoke.sh              # ~590 assertions across the whole engine
 sh tests/sector-serialize-roundtrip.sh # SectorDocument:Serialize() fidelity
 ```
 
 Both exit non-zero on failure. Run them before every commit — the engine's
 geometry, movement, raycasting, acoustics and editor math are all covered here,
 and this is the only automated check that exists (there is no CI yet).
+
+### Mutation testing
+
+An assertion that passes both before and after a deliberate break is not testing
+anything. `tests/mutate.sh` breaks the implementation on purpose and reports
+whether the suite noticed:
+
+```sh
+sh tests/mutate.sh shared/TDFrame/Core/SectorGeometry.luau \
+    's|local z0 = math.max(quadZ0, cellZ0)|local z0 = cellZ0|' \
+    "wall clip ignores the quad bottom"
+```
+
+It prints `caught (N)`, `SURVIVED`, or `NOT-APPLIED`, and always restores the
+file. **`NOT-APPLIED` is why the script exists**: a `sed` with the wrong
+indentation silently changes nothing, the suite passes, and the result looks
+identical to a mutation that was correctly caught.
+
+This has found a real gap in every stage of the surface-painting work. Note that
+`SectorEditOverlay`, `SectorTopDown` and the rest of the Roblox-dependent UI are
+not in the headless harness, so mutations there always survive — that is a
+coverage boundary, not a test failure.
 
 ### Adding tests: the 200-register ceiling
 
@@ -117,7 +139,8 @@ shared/TDFrame/
 client/       client entry + PrivateState store
 server/       PlayerRegistry (room/position authority), StateForce, PrivateState
 plugin/       legacy Studio plugin — targets the DELETED tile format; unused
-tests/        headless suites
+tests/        headless suites + mutate.sh
+tools/        nnscale.py (atlas upscaler) + the add-your-own-tileset guide
 ```
 
 ### The map pipeline
@@ -181,6 +204,10 @@ and wall boundaries. Painted tiles are a **visual surface layer over** it — a
 sector's `floorTex` remains the fallback wherever no cell is painted, so maps
 authored before this existed are unaffected.
 
+**Adding your own tileset — including the nearest-neighbour upscale that keeps
+pixel art from going blurry in first person — is written up step by step in
+[`tools/README.md`](tools/README.md).**
+
 Tilesets live in [`Config/Tilesets.luau`](shared/TDFrame/Config/Tilesets.luau):
 one image holding a grid of tiles, with `imageW`/`imageH`, an optional
 `tileW`/`tileH` (default 16), and named `tiles` entries carrying 0-based
@@ -195,6 +222,18 @@ An entry whose `image` is missing or still a `YOUR_..._HERE` placeholder is
 **paintable anyway**: it renders as a per-tile colour swatch, so a level can be
 blocked out before any artwork exists. Point `image` at the real atlas later and
 the same map picks it up.
+
+**Clipping.** By default a cell is cut to its sector's polygon, so paint can
+never bleed past a wall, into a hole, or across a concave notch. That is right
+for flooring and wrong for detail — a cliff lip or a grass tuft straddling a
+boundary gets sliced in half mid-tile. `Shift+L` turns clipping off: cells then
+render whole, and can be painted over open void entirely, anchored to the
+nearest sector for their height and light. It is a per-cell property, so one map
+mixes both freely. Purely visual either way — painting over void does not create
+floor there, and the player falls straight through.
+
+Unclipped painting is **2-D only**: first person paints by raycasting onto a
+surface, and over void there is nothing to hit.
 
 **Three layers.** Floor and ceiling cells are addressed by GLOBAL grid
 coordinates (`floor(worldX / cellW)`) plus an owning sector, so reshaping a

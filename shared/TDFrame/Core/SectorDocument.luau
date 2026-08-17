@@ -619,12 +619,29 @@ local function applyOrientation(rec, def)
 end
 
 -- layer: "floor" | "ceiling".
--- def:   { set, tile, rot?, flipX?, flipY? }
+-- def:   { set, tile, rot?, flipX?, flipY?, unclipped? }
 --   set   Config/Tilesets.luau KEY (not an asset id — see that file's header
 --         on why a tile stores a name and never a column/row or an id)
 --   tile  key into that tileset's `tiles` table
 --   rot   degrees clockwise; stored only when it is a non-zero quarter turn
 --   flipX/flipY  stored only when true
+--   unclipped  stored only when true — see below
+--
+-- UNCLIPPED CELLS. Normally a cell is cut to its sector's polygon, so painted
+-- art can never bleed past a wall, into a hole, or across a concave notch. That
+-- is right for FLOORING and wrong for DETAIL: a cliff lip, a grass tuft or an
+-- overgrown border wants to hang past the boundary, and a cell straddling a
+-- wall gets sliced in half mid-tile instead. `unclipped` renders the cell WHOLE,
+-- and lets it be painted over open void entirely — its `sectorId` then supplies
+-- only the height and light to draw it at, not a shape to cut it to.
+--
+-- It stays a per-CELL property rather than a per-map or per-tileset mode so one
+-- map can do both, which is the normal case: clipped flooring inside the rooms,
+-- unclipped decoration spilling over their edges.
+--
+-- Purely visual either way. Sector geometry remains authoritative for topology,
+-- collision, portals and heights — painting a cell over the void does not create
+-- floor there, and the player will fall straight through it.
 --
 -- Repainting the same cell overwrites in place, matching how a brush behaves.
 -- Cell indices are floored for the same reason vertex coordinates are rounded
@@ -637,6 +654,7 @@ function SectorDocument:PaintSurfaceTile(layer: string, sectorId: number, cx: nu
 		sectorId = sectorId, cx = cx, cy = cy,
 		set = def.set, tile = def.tile,
 	}, def)
+	if def.unclipped then rec.unclipped = true end
 	self._surfaceTiles[layer][flatTileKey(sectorId, cx, cy)] = rec
 	return rec
 end
@@ -881,7 +899,12 @@ function SectorDocument:ValidateTiles(sectorAt, getTileset)
 	for layer in pairs(FLAT_LAYERS) do
 		for _, rec in ipairs(self:SurfaceTiles(layer)) do
 			local set = getTileset(rec.set)
-			if set then
+			-- An UNCLIPPED cell is outside its sector ON PURPOSE (detail hanging
+			-- past a boundary, or painted over open void), so the containment
+			-- test that defines an orphan does not apply to it at all. Reporting
+			-- them here would bury the real orphans — the cells stranded by a
+			-- vertex drag — under every deliberately-overhanging one.
+			if set and not rec.unclipped then
 				local wx, wy = Tileset.CellCenter(set, rec.cx, rec.cy)
 				if sectorAt(wx, wy) ~= rec.sectorId then
 					rec.layer = layer

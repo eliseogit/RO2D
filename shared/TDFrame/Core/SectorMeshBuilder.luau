@@ -384,7 +384,16 @@ function SectorMeshBuilder.BuildPlan(map, cfg)
 				local uv = Tileset.UVRect(set, cell.tile, cell.rot, cell.flipX, cell.flipY)
 				if uv then
 					local x0, y0, x1, y1 = Tileset.CellBounds(set, cell.cx, cell.cy)
-					local clipped = SectorGeometry.ClipCellToSector(map, cell.sectorIndex, x0, y0, x1, y1)
+					-- An UNCLIPPED cell is the whole square, wherever it sits —
+					-- its sector supplies only the height and light to draw it
+					-- at, not a shape to cut it to (see PaintSurfaceTile). Two
+					-- triangles, wound like every other quad here.
+					local clipped
+					if cell.unclipped then
+						clipped = { { x0, y0, x1, y0, x1, y1 }, { x0, y0, x1, y1, x0, y1 } }
+					else
+						clipped = SectorGeometry.ClipCellToSector(map, cell.sectorIndex, x0, y0, x1, y1)
+					end
 					if #clipped > 0 then
 						local up = layer == "floor"
 						local g = tileGroup(cell.set, set.image, shadeFor(cell.sectorIndex))

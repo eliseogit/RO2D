@@ -353,6 +353,12 @@ function GameManager.Init()
 		tilePalette:SetLayer(editOverlay:CyclePaintLayer())
 	end
 	tilePalette:SetLayerCallback(cyclePaintLayer)
+	-- Clip toggle, same shape. `not` because the overlay stores "unclipped"
+	-- (the exception) while the button reads "Clip" (the normal state).
+	local function togglePaintClip()
+		tilePalette:SetClip(not editOverlay:TogglePaintUnclipped())
+	end
+	tilePalette:SetClipCallback(togglePaintClip)
 	-- Always-on-during-play HUD minimap (not Studio-gated — distinct from the
 	-- full-screen editor view). screenGui-parented so it survives
 	-- canvas.Visible=false in FP, same reasoning as editPanel above.
@@ -827,6 +833,8 @@ function GameManager.Init()
 		"  -- surface paint (both views) --",
 		"  Y: toggle paint (palette on right)",
 		"  L: layer — floor / ceiling / wall",
+		"  Shift+L: clip to sector on/off",
+		"     off = draw past edges + over void (2-D)",
 		"     2-D: click/drag (floor + ceiling)",
 		"     FP:  hold click, aim at that surface",
 		"     walls are FP-only",
@@ -1560,13 +1568,15 @@ function GameManager.Init()
 						-- square, so it can't itself show WHICH tile would land.
 						local setName, tileKey = editOverlay:GetPaintTile()
 						local layer = editOverlay:GetPaintLayer()
+						local clip = if editOverlay:GetPaintUnclipped() then " NO-CLIP" else ""
 						editorBanner.Text = if layer == "wall"
 							then "  SURFACE PAINT [wall]: first-person only (G) — L to switch layer, Y to exit"
 							elseif not tileKey
 							then "  SURFACE PAINT: no tile selected — pick one from the palette, Y to exit"
 							else string.format(
-								"  SURFACE PAINT [%s]: %s / %s — drag paint, Shift erase, Alt eyedrop, L layer, Y to exit",
-								layer, tostring(setName), tostring(tileKey))
+								"  SURFACE PAINT [%s%s]: %s / %s — drag paint, Shift erase, Alt eyedrop, "
+									.. "L layer, Shift+L clip, Y to exit",
+								layer, clip, tostring(setName), tostring(tileKey))
 					else
 						editorBanner.Text = "  EDITING MODE — B to exit"
 					end
@@ -1635,13 +1645,14 @@ function GameManager.Init()
 				if editOverlay:GetPaintMode() then
 					local setName, tileKey = editOverlay:GetPaintTile()
 					local layer = editOverlay:GetPaintLayer()
+					local clip = if editOverlay:GetPaintUnclipped() then " NO-CLIP" else ""
 					local aim = if fpHitPaintable(hit)
 						then "aim to paint"
 						else "aim at a " .. string.upper(layer)
 					editorBanner.Text = if tileKey
 						then string.format(
-							"  SURFACE PAINT [%s]: %s / %s — %s, Shift erase, Alt eyedrop, L layer, Y to exit",
-							layer, tostring(setName), tostring(tileKey), aim)
+							"  SURFACE PAINT [%s%s]: %s / %s — %s, Shift erase, Alt eyedrop, L layer, Y to exit",
+							layer, clip, tostring(setName), tostring(tileKey), aim)
 						else "  SURFACE PAINT: no tile selected — pick one from the palette, Y to exit"
 					editSelectionBox.Adornee = nil
 					if hit then
@@ -2039,17 +2050,27 @@ function GameManager.Init()
 					-- reopening the palette must show whatever layer the brush is
 					-- actually on, not reset the button to its constructed label.
 					tilePalette:SetLayer(editOverlay:GetPaintLayer())
+					tilePalette:SetClip(not editOverlay:GetPaintUnclipped())
 				else
 					tilePalette:Close()
 				end
 			end
 		elseif input.KeyCode == Enum.KeyCode.L and IS_STUDIO then
-			-- Surface Paint layer cycle: floor -> ceiling -> wall. Gated on
-			-- paint mode being armed rather than just on "editing" — L is
-			-- otherwise a free letter, but a key that silently changes hidden
-			-- state while the palette isn't even open is a trap.
+			-- Surface Paint: L cycles the layer (floor -> ceiling -> wall),
+			-- Shift+L toggles clip-to-sector. Both gated on paint mode being
+			-- armed rather than just on "editing" — L is otherwise a free
+			-- letter, but a key that silently changes hidden state while the
+			-- palette isn't even open is a trap.
+			--
+			-- Shift is also the erase modifier, which does NOT collide: that one
+			-- is read at mouse-down, this at a keypress.
 			if cur == "editing" and editOverlay:GetPaintMode() then
-				cyclePaintLayer()
+				if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
+					or UserInputService:IsKeyDown(Enum.KeyCode.RightShift) then
+					togglePaintClip()
+				else
+					cyclePaintLayer()
+				end
 			end
 		elseif input.KeyCode == Enum.KeyCode.J and IS_STUDIO then
 			if cur == "editing" and viewMode == "fp" then
