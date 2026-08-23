@@ -45,6 +45,7 @@
 -- DECAL_LOCAL_CORNERS already uses. v=0 is the TOP of the source image, per
 -- the convention DecalQuad established and the user confirmed in Studio.
 local Tilesets = require(script.Parent.Parent.Config.Tilesets)
+local Textures = require(script.Parent.Parent.Config.Textures)
 
 local Tileset = {}
 
@@ -56,9 +57,75 @@ Tileset.DEFAULT_TILE_PX = 16
 -- Half a source texel, in atlas pixels. See the header's UVRect note.
 local UV_INSET_PX = 0.5
 
+-- Namespace prefix for a raw Config/Textures.luau entry addressed as a
+-- paintable "tileset" of exactly one tile, keyed TEXTURE_TILE_KEY (see
+-- below). Chosen to be unrepresentable as a real Tilesets.luau key (Lua
+-- table keys never contain "@" by this project's own naming convention), so
+-- there is no collision risk between the two registries. Deliberately NOT
+-- ":" as the separator despite reading naturally that way — this exact
+-- string doubles as a TileSurfaces/<key>.model.json FILENAME
+-- (SectorMeshBuilder looks the painted cell's `set` field up verbatim via
+-- FindFirstChild), and ":" is forbidden in a Windows filename; "_" isn't.
+-- Exposed publicly so SectorTilePalette/SectorEditOverlay build the SAME
+-- "@texture_<key>" string this module parses, rather than each hardcoding
+-- the convention independently.
+Tileset.TEXTURE_PREFIX = "@texture_"
+Tileset.TEXTURE_TILE_KEY = "whole"
+
+-- Synthesizes a REAL single-tile tileset from a Config/Textures.luau-SHAPED
+-- entry ({name, asset, imageW?, imageH?, cellW?, cellH?}) — not a degenerate
+-- placeholder. tileW/tileH are set to the texture's own REAL declared
+-- imageW/imageH (never e.g. 1x1), which is what makes the result
+-- indistinguishable from an author hand-writing a genuine one-tile
+-- Tilesets.luau entry to every OTHER function in this module (PixelRect/
+-- UVRect math, and everything built on them) — no per-consumer special-
+-- casing required anywhere else. Requires BOTH imageW and imageH; returns
+-- nil otherwise — a texture not yet paintable-as-a-tile is exactly like an
+-- unconfigured tileset, not an error.
+--
+-- Takes the entry TABLE directly, not a registry key, so it's a pure
+-- function testable with a plain fixture the same way every other function
+-- here already is — this codebase deliberately never binds its headless
+-- tests to live Config data (see this file's own header, and
+-- sector-smoke.sh's, on why); the registry lookup lives only in Get below.
+function Tileset.FromTexture(entry)
+	if not entry or not entry.imageW or not entry.imageH then
+		return nil
+	end
+	return {
+		name = entry.name, image = entry.asset,
+		imageW = entry.imageW, imageH = entry.imageH,
+		tileW = entry.imageW, tileH = entry.imageH,
+		cellW = entry.cellW or Tileset.DEFAULT_TILE_PX,
+		cellH = entry.cellH or Tileset.DEFAULT_TILE_PX,
+		autoGrid = false,
+		tiles = { [Tileset.TEXTURE_TILE_KEY] = { col = 0, row = 0 } },
+	}
+end
+
+-- Synthesized-tileset cache, keyed by the full "@texture_<key>" name. The
+-- inputs (a Config/Textures.luau entry's own fields) are static for the
+-- lifetime of the process, so a synthesized entry never needs to be rebuilt
+-- once created — this is purely to avoid reallocating an identical table on
+-- every single Get() call across a raster build (called per painted cell,
+-- not per pixel, but still worth avoiding needless garbage).
+local textureTilesetCache = {}
+
 function Tileset.Get(setName: string?)
 	if not setName then return nil end
-	return Tilesets[setName]
+	local real = Tilesets[setName]
+	if real then return real end
+	if setName:sub(1, #Tileset.TEXTURE_PREFIX) == Tileset.TEXTURE_PREFIX then
+		local cached = textureTilesetCache[setName]
+		if cached then return cached end
+		local key = setName:sub(#Tileset.TEXTURE_PREFIX + 1)
+		local synthesized = Tileset.FromTexture(Textures[key])
+		if synthesized then
+			textureTilesetCache[setName] = synthesized
+		end
+		return synthesized
+	end
+	return nil
 end
 
 -- (tileW, tileH): the size of one tile IN THE ATLAS IMAGE, in source pixels.

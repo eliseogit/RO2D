@@ -88,6 +88,24 @@ function SectorEditDefaults.Sound(x: number, y: number)
 	return { x = x, y = y, sound = "test_loop", volume = 1, radius = 6 }
 end
 
+-- targetX/targetY default to the cue's OWN position ("look at me" is the
+-- common case — the panel's Target X/Y fields are the fix-up for panning
+-- somewhere else). radius in tiles (matches Emitter/Sound's convention).
+-- duration/returnDuration are seconds, not tiles. holdSeconds = 0 means
+-- "hold exactly as long as the player stays inside the radius" (see
+-- Core/CameraCues.ShouldRelease) — but freezePlayer defaults true below, and
+-- a frozen player can't walk out to trigger that release, so an explicit
+-- non-zero default here is the honest one; ShouldRelease's own duration+1
+-- fallback exists as a safety net for a hand-authored 0, not as this
+-- default's real behavior.
+function SectorEditDefaults.CamCue(x: number, y: number)
+	return {
+		x = x, y = y, radius = 4, targetX = x, targetY = y,
+		duration = 1, zoom = nil, holdSeconds = 2, returnDuration = 0.6,
+		freezePlayer = true,
+	}
+end
+
 -- inheritFrom (optional): a sector record as returned by doc:GetSector(id) —
 -- when the caller had a sector selected at draw-start, its floorZ/ceilZ/
 -- textures/light carry over, which reads much better for extending an

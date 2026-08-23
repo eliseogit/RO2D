@@ -37,7 +37,7 @@ local SectorMeshBuilder  = require(TDFrame.Core.SectorMeshBuilder)
 local SectorBillboards   = require(TDFrame.Core.SectorBillboards)
 local SectorTopDown      = require(TDFrame.Core.SectorTopDown)
 local SectorEditOverlay  = require(TDFrame.Core.SectorEditOverlay)
-local SectorEditPicking2D = require(TDFrame.Core.SectorEditPicking2D)
+local SectorEditPicking2D = require(TDFrame.Core.SectorEditPicking2D) -- Don't pmo.
 local SectorEditDefaults = require(TDFrame.Core.SectorEditDefaults)
 local SectorPicking3D    = require(TDFrame.Core.SectorPicking3D)
 local SectorEditPanel    = require(TDFrame.Core.SectorEditPanel)
@@ -46,6 +46,8 @@ local SectorMinimap      = require(TDFrame.Core.SectorMinimap)
 local DialogueBox        = require(TDFrame.Core.DialogueBox)
 local InteractionHandler = require(TDFrame.Core.InteractionHandler)
 local AudioManager       = require(TDFrame.Core.AudioManager)
+local CameraDirector     = require(TDFrame.Core.CameraDirector)
+local CameraCues         = require(TDFrame.Core.CameraCues)
 local Sprites            = require(TDFrame.Config.Sprites)
 local Sounds             = require(TDFrame.Config.Sounds)
 local LightingConfig     = require(TDFrame.Config.LightingConfig)
@@ -59,6 +61,7 @@ local PlayerAnimations   = require(TDFrame.Player.PlayerAnimations)
 local SectorFlat     = require(TDFrame.World.SectorFlat)
 local SectorStep     = require(TDFrame.World.SectorStep)
 local SectorGauntlet = require(TDFrame.World.SectorGauntlet)
+local SchoolMap      = require(TDFrame.World.SchoolMap)
 -- Client-only module (StarterPlayerScripts.Client.TDFrame, replicated to
 -- PlayerScripts). GameManager is required from init.client.luau, so LocalPlayer
 -- is valid here.
@@ -264,7 +267,7 @@ function GameManager.Init()
 	-- for the level editor, indexed identically to sectorMaps.
 	local sectorMaps = {}
 	local mapDocuments = {}
-	for _, mapData in ipairs({ SectorFlat, SectorStep, SectorGauntlet }) do
+	for _, mapData in ipairs({ SectorFlat, SectorStep, SectorGauntlet, SchoolMap }) do
 		local ok, result = pcall(SectorMap.new, mapData)
 		if ok then
 			sectorMaps[#sectorMaps + 1] = result
@@ -290,6 +293,10 @@ function GameManager.Init()
 	-- enterMap below (derived from map.name, not mapIndex, so it's correct
 	-- regardless of whether the caller already updated mapIndex first).
 	local currentDocument = mapDocuments[mapIndex]
+	-- Radius-in-tiles -> world-px-prepared camera cues for the current map
+	-- (see prepareCues below) — re-derived on every enterMap/commitDocumentEdit,
+	-- read every frame by both "playing" onUpdate branches.
+	local currentCues = nil
 
 	-- Map debug viewer parents to the ScreenGui (NOT the canvas) so the M key
 	-- works over the native viewport while the canvas is hidden.
@@ -317,6 +324,16 @@ function GameManager.Init()
 	-- never torn down across state/view/map changes; enterMap and
 	-- commitDocumentEdit re-point it at the current map via LoadRoom.
 	local audio = AudioManager.new(Sounds, Sprites)
+	-- Scripted camera control (CameraDirector): one instance, shared by both
+	-- views, since the "playing" state's topdown/fp onUpdate branches are
+	-- mutually exclusive per frame. camCuesInside tracks which camcue (by
+	-- _docId, nil = none) the player is currently standing inside, and
+	-- camCueElapsed how long they've been there — both reset on every map
+	-- switch alongside cameraDirector:Reset() (see enterMap).
+	local cameraDirector = CameraDirector.new()
+	-- camCueActive is the same cue's PREPARED record (nil once released, even
+	-- during the Follow() release blend — see updateCameraCues below for why).
+	local camCuesInside, camCueActive, camCueElapsed = nil, nil, 0
 	-- The 2-D presentation lives on the canvas (visible in top-down mode).
 	local topDown = SectorTopDown.new(canvas)
 	-- commitDocumentEdit is assigned much later (once enterMap/buildWorld
@@ -579,6 +596,65 @@ function GameManager.Init()
 		return prepared
 	end
 
+	-- Camera cues (radius authored in tiles, CameraCues.Evaluate works in px)
+	-- — same shape/reasoning as prepareEmitters above. _docId doubles as the
+	-- CameraCues.Evaluate `insideId`/`entered/exitedCue._docId` identity.
+	local function prepareCues(mapData)
+		if not mapData.camcues then return nil end
+		local prepared = {}
+		for _, c in ipairs(mapData.camcues) do
+			prepared[#prepared + 1] = {
+				x = c.x, y = c.y, radiusPx = (c.radius or 4) * 16,
+				targetX = c.targetX or c.x, targetY = c.targetY or c.y,
+				duration = c.duration or 1, zoom = c.zoom,
+				holdSeconds = c.holdSeconds or 0, returnDuration = c.returnDuration or 0.6,
+				freezePlayer = c.freezePlayer ~= false,
+				_docId = c._docId,
+			}
+		end
+		return prepared
+	end
+
+	-- Evaluates camera cues against the caller's own position source (2-D:
+	-- mover; FP: look — they can diverge during noclip fly, so each branch
+	-- passes its own, mirroring how audio:Update already sources position
+	-- per-branch). Owns the imperative dt/hold-timer bookkeeping the pure
+	-- CameraCues module deliberately doesn't (same split as SectorAcoustics).
+	--
+	-- camCueActive is cleared to nil the INSTANT Follow() is called (entry or
+	-- exit or hold-timeout alike) — not once the release blend finishes —
+	-- because that's the exact moment freezePlayer's suspension of
+	-- movement/look must end too (see the "playing" onUpdate branches below).
+	-- Only lookAt is conditioned on freezePlayer here: a non-freezing cue
+	-- still pans the camera (opts.zoom/position), it just never asks
+	-- CameraDirector for a lookAt target, so FP's mouse-driven look is never
+	-- fought — see the module header comment on CameraDirector for why.
+	local function updateCameraCues(dt, px, py)
+		if not currentCues then return end
+		local newInside, entered, exited = CameraCues.Evaluate(currentCues, px, py, camCuesInside)
+		camCuesInside = newInside
+		if entered then
+			camCueActive = entered
+			camCueElapsed = 0
+			local opts = { zoom = entered.zoom }
+			if entered.freezePlayer then
+				opts.lookAtX, opts.lookAtY = entered.targetX, entered.targetY
+			end
+			cameraDirector:PanTo(entered.targetX, entered.targetY, entered.duration, opts)
+		end
+		if exited and camCueActive and exited._docId == camCueActive._docId then
+			cameraDirector:Follow(exited.returnDuration)
+			camCueActive = nil
+		end
+		if camCueActive then
+			camCueElapsed += dt
+			if CameraCues.ShouldRelease(camCueActive, camCueElapsed) then
+				cameraDirector:Follow(camCueActive.returnDuration)
+				camCueActive = nil
+			end
+		end
+	end
+
 	-- Loads `map` as the active world: physics, sprites, the 2-D raster, and —
 	-- when the FP view is live — the compiled geometry and billboards.
 	-- Resolves a spawn point, recovering from one that landed in the void (an
@@ -619,6 +695,11 @@ function GameManager.Init()
 		mover:SetColliders(spriteManager:GetColliders())
 		topDown:LoadMap(map)
 		topDown:SetLighting(lightingCfg, prepareEmitters(map.data))
+		currentCues = prepareCues(map.data)
+		-- A mid-pan/frozen override never carries into a freshly loaded map's
+		-- coordinate space (see CameraDirector:Reset's own doc comment).
+		cameraDirector:Reset()
+		camCuesInside, camCueActive, camCueElapsed = nil, nil, 0
 		minimap:LoadMap(map)
 		audio:LoadRoom(map)
 		if worldFolder then
@@ -686,6 +767,7 @@ function GameManager.Init()
 
 		topDown:LoadMap(currentMap)
 		topDown:SetLighting(lightingCfg, prepareEmitters(currentMap.data))
+		currentCues = prepareCues(currentMap.data)
 		minimap:LoadMap(currentMap)
 		-- Diff-based inside LoadRoom: an edit that didn't touch a given sound
 		-- source updates it in place without restarting its loop, so
@@ -825,6 +907,7 @@ function GameManager.Init()
 		"  1: object      2: emitter",
 		"  3: interactable  4: exit",
 		"  5: decal (floor/wall)  6: sound",
+		"  7: camera cue",
 		"  J: split selected edge",
 		"  Shift+click: multi-select",
 		"    (click+drag any selected item to move all)",
@@ -832,7 +915,9 @@ function GameManager.Init()
 		"  Delete: delete selected",
 		"  -- surface paint (both views) --",
 		"  Y: toggle paint (palette on right)",
-		"  L: layer — floor / ceiling / wall",
+		"  L: layer — floor / ceiling / wall / floor bg",
+		"     floor bg: tile behind an existing floor tile's",
+		"     own transparent margin (needs one there first)",
 		"  Shift+L: clip to sector on/off",
 		"     off = draw past edges + over void (2-D)",
 		"     2-D: click/drag (floor + ceiling)",
@@ -996,7 +1081,11 @@ function GameManager.Init()
 	-- camera). lastFpHit.x/y stands in for the 2-D mouse position — it
 	-- already lands exactly on the target surface (see the FP click-select
 	-- connection above), so no new correlation step is needed here either.
-	local function createAtFpHit(kind: string)
+	-- texOverride (decal only): see SectorEditOverlay:_createAtMouse's own
+	-- doc comment — the palette's Decals section passes a picked texture
+	-- through here; every other caller (including the `5` keybind) omits it
+	-- and gets today's inherit-from-surface behavior unchanged.
+	local function createAtFpHit(kind: string, texOverride: string?)
 		if not lastFpHit then
 			warn("[TDFrame] can't place " .. kind .. ": crosshair isn't hitting anything within range")
 			return
@@ -1013,6 +1102,8 @@ function GameManager.Init()
 			newId = currentDocument:AddExit(SectorEditDefaults.Exit(wx, wy))
 		elseif kind == "sound" then
 			newId = currentDocument:AddSound(SectorEditDefaults.Sound(wx, wy))
+		elseif kind == "camcue" then
+			newId = currentDocument:AddCamCue(SectorEditDefaults.CamCue(wx, wy))
 		elseif kind == "decal" then
 			-- Floor and wall — resolved via the same SectorAt/NearestEdge
 			-- techniques the FP click-select connection already uses.
@@ -1022,7 +1113,7 @@ function GameManager.Init()
 					warn("[TDFrame] can't place a decal: crosshair isn't over any sector")
 					return
 				end
-				local floorTex = currentDocument:GetSector(sectorId).floorTex
+				local floorTex = texOverride or currentDocument:GetSector(sectorId).floorTex
 				newId = currentDocument:AddDecal(SectorEditDefaults.Decal(wx, wy, sectorId, floorTex))
 			elseif lastFpHit.kind == "wall" then
 				local tol = 12  -- world px; matches the FP click-select handler's own edge tolerance
@@ -1036,7 +1127,8 @@ function GameManager.Init()
 				local width, height = 16, 16
 				local u0 = u - width / 2
 				local v0 = lastFpHit.z - sec.floorZ - height / 2  -- real aim height from the 3-D ray hit
-				newId = currentDocument:AddDecal(SectorEditDefaults.DecalWall(sectorId, holeIndex, edgePos, u0, v0, sec.wallTex))
+				newId = currentDocument:AddDecal(SectorEditDefaults.DecalWall(
+					sectorId, holeIndex, edgePos, u0, v0, texOverride or sec.wallTex))
 			else
 				warn("[TDFrame] can't place a decal here — aim at a floor or wall")
 				return
@@ -1156,6 +1248,8 @@ function GameManager.Init()
 			currentDocument:RemoveDecal(sel.id)
 		elseif sel.kind == "sound" then
 			currentDocument:RemoveSound(sel.id)
+		elseif sel.kind == "camcue" then
+			currentDocument:RemoveCamCue(sel.id)
 		else -- "edge"
 			warn("[TDFrame] edges aren't independently deletable — delete the sector, or edit its texture fields")
 			return
@@ -1303,8 +1397,12 @@ function GameManager.Init()
 
 			-- ============ top-down (2-D) branch ============
 			if viewMode == "topdown" then
-				-- Dialogue freezes movement (idle sprite), old-game behavior.
-				local v = if dialogueActive then Vector2.zero else inputHandler:GetMoveVector()
+				local prePx, prePy = mover:GetPosition()
+				updateCameraCues(dt, prePx, prePy)
+				local cueFreezing = camCueActive ~= nil and camCueActive.freezePlayer == true
+				-- Dialogue (or a freezing camera cue) freezes movement (idle
+				-- sprite), old-game behavior.
+				local v = if dialogueActive or cueFreezing then Vector2.zero else inputHandler:GetMoveVector()
 				local moving = v ~= Vector2.zero
 				if moving then
 					if v.Magnitude > 1 then
@@ -1326,6 +1424,17 @@ function GameManager.Init()
 					states2d = combineStates(states2d, remoteEntityManager:GetStates())
 				end
 				topDown:Update(dt, px, py, facing2d, moving, states2d)
+				-- px,py (the player's actual position, what ordinary follow
+				-- targets) — NOT a viewport corner. SetCameraOverride/PanTo
+				-- both deal in this same world-point-CENTER convention; see
+				-- SectorTopDown's clampToViewport for the corner conversion.
+				local dcx, dcy, dzoom, _, _, _, dactive =
+					cameraDirector:Update(dt, px, py, currentMap.data.zoom2d or 2)
+				if dactive then
+					topDown:SetCameraOverride(dcx, dcy, dzoom)
+				else
+					topDown:ClearCameraOverride()
+				end
 				-- [Z] prompt over the player when something is in reach
 				-- (GetNearbyInteractable returns nil while dialogue is open).
 				local nearby = interactionHandler:GetNearbyInteractable()
@@ -1349,9 +1458,14 @@ function GameManager.Init()
 			-- ============ first-person (3-D) branch ============
 			indicator.Visible = false
 			local spaceDown = UserInputService:IsKeyDown(Enum.KeyCode.Space)
-			if dialogueActive then
-				-- Dialogue freezes look and movement; the frame below still
-				-- drives the camera/flashlight/billboards from current state.
+			local prePx, prePy = look:GetPosition()
+			updateCameraCues(dt, prePx, prePy)
+			local cueFreezing = camCueActive ~= nil and camCueActive.freezePlayer == true
+			if dialogueActive or cueFreezing then
+				-- Dialogue (or a freezing camera cue) freezes look and
+				-- movement; the frame below still drives the camera/
+				-- flashlight/billboards from current state — CameraDirector
+				-- supplies the override pose/lookAt in that case.
 			elseif flyMode then
 				-- Noclip flight: Space up, LeftShift down, collisionless
 				-- planar movement via FPController.
@@ -1392,7 +1506,26 @@ function GameManager.Init()
 				-math.sin(pitchRad),
 				math.sin(angle) * cp
 			)
-			local pos = SectorWorldBuilder.ToWorld(px, py, eyeZ * 16)
+			-- CameraDirector override: position only by default; a
+			-- freezePlayer cue also supplies a lookAt point (opts.lookAtX/Y —
+			-- see updateCameraCues above), which replaces the mouse-derived
+			-- `dir` with a level look toward it. liveZ is eyeZ in TILES,
+			-- matching what SectorMover/GetEyeZ already use everywhere else
+			-- in this branch.
+			local dcx, dcy, _, dcz, lookAtX, lookAtY, dactive = cameraDirector:Update(dt, px, py, nil, eyeZ)
+			local camPx, camPy, camEyeZ = px, py, eyeZ
+			if dactive then
+				camPx, camPy = dcx, dcy
+				if dcz then camEyeZ = dcz end
+				if lookAtX then
+					local dlx, dly = lookAtX - camPx, lookAtY - camPy
+					local dist = math.sqrt(dlx * dlx + dly * dly)
+					if dist > 1e-4 then
+						dir = Vector3.new(dlx / dist, 0, dly / dist)
+					end
+				end
+			end
+			local pos = SectorWorldBuilder.ToWorld(camPx, camPy, camEyeZ * 16)
 			local camCF = CFrame.lookAt(pos, pos + dir)
 			workspace.CurrentCamera.CFrame = camCF
 			if flashlight then
@@ -1734,7 +1867,7 @@ function GameManager.Init()
 			end
 			if not lastFpHit or lastFpHit.kind == "object" or lastFpHit.kind == "emitter"
 				or lastFpHit.kind == "interactable" or lastFpHit.kind == "exit" or lastFpHit.kind == "decal"
-				or lastFpHit.kind == "sound" then
+				or lastFpHit.kind == "sound" or lastFpHit.kind == "camcue" then
 				-- nil, or an entity/decal kind (Phase 14 sets fpSelection for
 				-- those directly from hit.docId, no 2-D-picker classification).
 				if lastFpHit then
@@ -2123,6 +2256,22 @@ function GameManager.Init()
 	bindEditorKey("TDFrame_ExitKey", Enum.KeyCode.Four, "exit")
 	bindEditorKey("TDFrame_DecalKey", Enum.KeyCode.Five, "decal")
 	bindEditorKey("TDFrame_SoundKey", Enum.KeyCode.Six, "sound")
+	bindEditorKey("TDFrame_CamCueKey", Enum.KeyCode.Seven, "camcue")
+
+	-- Palette-driven decal placement (SectorTilePalette's Decals tab): the
+	-- SAME one-shot creation `bindEditorKey` above uses for key `5`, just
+	-- triggered by a grid click instead of a keypress, with an explicit
+	-- texture instead of inheriting the surface's own. Placed here (not with
+	-- the palette's other callback wiring earlier in Init) because it needs
+	-- `createAtFpHit` and `viewMode`, both declared later in this function
+	-- than the palette itself is constructed.
+	tilePalette:SetDecalPickCallback(function(entry)
+		if viewMode == "fp" then
+			createAtFpHit("decal", entry.asset)
+		else
+			editOverlay:CreateAtMouse("decal", entry.asset)
+		end
+	end)
 
 	-- Copy (C) / Paste (P): same proactive ContextActionService priority-Sink
 	-- insurance as bindEditorKey above, even though neither is a KNOWN

@@ -93,6 +93,7 @@ function SectorDocument.new(name: string)
 		_exits          = {}, _exitOrder          = {},
 		_decals         = {}, _decalOrder         = {},
 		_sounds         = {}, _soundOrder         = {},
+		_camcues        = {}, _camcueOrder        = {},
 
 		-- Painted surface tiles, sparse, one bucket per LAYER. The two flat
 		-- layers are keyed "<sectorId>:<cx>:<cy>"; walls are keyed by their own
@@ -104,6 +105,7 @@ function SectorDocument.new(name: string)
 
 		_spawnX = nil, _spawnY = nil, _spawnAngle = nil,
 		_music = nil,  -- Config/Sounds.luau KEY for the map's ambient music bed
+		_camDefaultX = nil, _camDefaultY = nil, _camDefaultZoom = nil,
 	}, SectorDocument)
 end
 
@@ -461,6 +463,9 @@ end
 function SectorDocument:Sounds()
 	return self._sounds
 end
+function SectorDocument:CamCues()
+	return self._camcues
+end
 
 -- ============================================================
 -- Flat entities: objects, emitters, interactables, exits, decals.
@@ -557,6 +562,27 @@ function SectorDocument:GetSound(id: number) return self._sounds[id] end
 function SectorDocument:SetSound(id: number, fields) setFlat(self._sounds, id, fields) end
 function SectorDocument:RemoveSound(id: number) removeFlat(self._sounds, self._soundOrder, id) end
 
+-- def: { x, y, radius (tiles, matches emitter/sound radius convention),
+-- targetX, targetY (default = x,y — "look at me" is the common case),
+-- duration (seconds the pan takes to reach target; 0 = instant),
+-- zoom? (2-D only), holdSeconds (0 = hold exactly as long as the player
+-- stays inside radius — but see freezePlayer below, a frozen player can't
+-- walk out to trigger that, so Core/CameraCues.ShouldRelease falls back to
+-- duration+1 in that case rather than holding forever), returnDuration
+-- (seconds CameraDirector:Follow() takes to blend back onto the player),
+-- freezePlayer (default true - FP's look direction is normally the mouse;
+-- while true, GameManager suspends movement/look input and faces the FP
+-- camera at targetX/targetY instead, so the shot actually looks at what
+-- it's panning to and there's no post-cue snap when input resumes).
+-- Consumed by GameManager via Core/CameraCues.Evaluate against the compiled
+-- map.data.camcues list.
+function SectorDocument:AddCamCue(def): number
+	return addFlat(self, self._camcues, self._camcueOrder, def)
+end
+function SectorDocument:GetCamCue(id: number) return self._camcues[id] end
+function SectorDocument:SetCamCue(id: number, fields) setFlat(self._camcues, id, fields) end
+function SectorDocument:RemoveCamCue(id: number) removeFlat(self._camcues, self._camcueOrder, id) end
+
 -- ============================================================
 -- Surface tiles: sparse per-cell painted art layered OVER a sector's own
 -- floorTex. Not a flat entity — deliberately the one storage shape in this
@@ -647,15 +673,32 @@ end
 -- Cell indices are floored for the same reason vertex coordinates are rounded
 -- (see roundPx) — the paint path derives them from a float mouse position, and
 -- a fractional cell index would produce a key no lookup could ever match.
+-- `def.bg` (floor only in practice — see PaintFloorBackground): a bulk-load
+-- from a re-exported world file carries a background directly in `def`, and
+-- it must go through applyOrientation exactly like the foreground does, or
+-- a bulk-loaded bg with an explicit rot=0/flipX=false stores denormalized
+-- and never converges to the canonical omitted-when-default shape on the
+-- next re-export. Absent that, an interactive repaint of just the
+-- foreground (the editor brush never sets def.bg) PRESERVES whatever
+-- background was already on this cell instead of silently destroying it —
+-- .bg is independently managed (Paint/EraseFloorBackground) and an
+-- unrelated foreground touch-up shouldn't wipe it.
 function SectorDocument:PaintSurfaceTile(layer: string, sectorId: number, cx: number, cy: number, def)
 	assertFlatLayer(layer)
 	cx, cy = math.floor(cx), math.floor(cy)
+	local key = flatTileKey(sectorId, cx, cy)
+	local old = self._surfaceTiles[layer][key]
 	local rec = applyOrientation({
 		sectorId = sectorId, cx = cx, cy = cy,
 		set = def.set, tile = def.tile,
 	}, def)
 	if def.unclipped then rec.unclipped = true end
-	self._surfaceTiles[layer][flatTileKey(sectorId, cx, cy)] = rec
+	if def.bg then
+		rec.bg = applyOrientation({ set = def.bg.set, tile = def.bg.tile }, def.bg)
+	elseif old and old.bg then
+		rec.bg = old.bg
+	end
+	self._surfaceTiles[layer][key] = rec
 	return rec
 end
 
@@ -675,14 +718,58 @@ function SectorDocument:GetSurfaceTile(layer: string, sectorId: number, cx: numb
 	return self._surfaceTiles[layer][flatTileKey(sectorId, math.floor(cx), math.floor(cy))]
 end
 
+-- Sets (or replaces) the tile behind an existing FLOOR cell's own tile —
+-- what shows through wherever that tile's own art has a transparent margin.
+-- Floor only: ceilings are never rasterized in SectorTopDown at all, so a
+-- ceiling background would be structurally unrenderable, and a CLIPPED
+-- floor cell already has its own sector's floor as a natural background —
+-- this exists specifically for UNCLIPPED cells, which don't. Not
+-- restricted to unclipped cells at the data-model level (harmless, just
+-- inert, if painted on a clipped one), but that's the intended use.
+--
+-- Requires the cell to already carry a foreground tile — a background with
+-- nothing in front of it isn't the use case this exists for. Returns false
+-- (no mutation) when there's no foreground cell yet, matching the "silent
+-- refusal, no warning spam during a drag" convention _paintCell already
+-- uses elsewhere (e.g. painting outside every sector without the unclipped
+-- brush armed).
+-- def: { set, tile, rot?, flipX?, flipY? } — same shape as a foreground
+-- tile's own def.
+function SectorDocument:PaintFloorBackground(sectorId: number, cx: number, cy: number, def): boolean
+	local rec = self._surfaceTiles.floor[flatTileKey(sectorId, math.floor(cx), math.floor(cy))]
+	if not rec then
+		return false
+	end
+	rec.bg = applyOrientation({ set = def.set, tile = def.tile }, def)
+	return true
+end
+
+-- Clears ONLY the background — the foreground tile is untouched. No-op
+-- (returns false) when there's nothing to clear, mirroring
+-- EraseSurfaceTile's own sweep-friendly contract.
+function SectorDocument:EraseFloorBackground(sectorId: number, cx: number, cy: number): boolean
+	local rec = self._surfaceTiles.floor[flatTileKey(sectorId, math.floor(cx), math.floor(cy))]
+	if not rec or not rec.bg then
+		return false
+	end
+	rec.bg = nil
+	return true
+end
+
 -- Sorted by (sectorId, cy, cx) — row-major within each sector, which is both
 -- deterministic and the order a renderer wants to walk. Returns fresh clones,
--- so a caller iterating this list can't accidentally mutate stored records.
+-- so a caller iterating this list can't accidentally mutate stored records —
+-- bg is cloned too (not just the outer record), so a caller mutating a
+-- returned cell's bg can't reach back into stored state either.
 function SectorDocument:SurfaceTiles(layer: string)
 	assertFlatLayer(layer)
 	local list = {}
 	for _, rec in pairs(self._surfaceTiles[layer]) do
-		list[#list + 1] = table.clone(rec)
+		local clone = table.clone(rec)
+		if clone.bg then
+			clone.bg = table.clone(clone.bg)
+		end
+		list[#list + 1] = clone
 	end
 	table.sort(list, function(a, b)
 		if a.sectorId ~= b.sectorId then return a.sectorId < b.sectorId end
@@ -1048,6 +1135,19 @@ function SectorDocument:GetMusic(): string?
 	return self._music
 end
 
+-- Where the 2-D camera starts on map load, instead of always snapping
+-- spawn-centered — e.g. an establishing shot the CAM_LERP follow then eases
+-- onto the player for free. Scalar like spawn/music, not an entity. No FP
+-- equivalent: FP's camera IS the player's eye every frame (no lerp layer to
+-- seed), and spawnAngle already covers "which way you start facing" there.
+function SectorDocument:SetDefaultCameraPose(x: number, y: number, zoom: number?)
+	self._camDefaultX, self._camDefaultY, self._camDefaultZoom = x, y, zoom
+end
+
+function SectorDocument:GetDefaultCameraPose(): (number?, number?, number?)
+	return self._camDefaultX, self._camDefaultY, self._camDefaultZoom
+end
+
 -- ============================================================
 -- Compile: resolve ID-based storage back to SectorMapBuilder's authoring
 -- shape and delegate entirely to it (see file header).
@@ -1151,6 +1251,9 @@ function SectorDocument:Compile(extra)
 		if extra.spawnX ~= nil or extra.spawnY ~= nil or extra.spawnAngle ~= nil then
 			self:SetSpawn(extra.spawnX, extra.spawnY, extra.spawnAngle)
 		end
+		if extra.camDefaultX ~= nil or extra.camDefaultY ~= nil or extra.camDefaultZoom ~= nil then
+			self:SetDefaultCameraPose(extra.camDefaultX, extra.camDefaultY, extra.camDefaultZoom)
+		end
 		if extra.objects then
 			for _, def in ipairs(extra.objects) do self:AddObject(def) end
 		end
@@ -1168,6 +1271,9 @@ function SectorDocument:Compile(extra)
 		end
 		if extra.sounds then
 			for _, def in ipairs(extra.sounds) do self:AddSound(def) end
+		end
+		if extra.camcues then
+			for _, def in ipairs(extra.camcues) do self:AddCamCue(def) end
 		end
 		-- Routed through the Paint* write paths (not copied verbatim) for the
 		-- same reason every other list here goes through its Add*: the write
@@ -1221,12 +1327,16 @@ function SectorDocument:Compile(extra)
 	if self._spawnY ~= nil then scratchExtra.spawnY = self._spawnY end
 	if self._spawnAngle ~= nil then scratchExtra.spawnAngle = self._spawnAngle end
 	if self._music ~= nil then scratchExtra.music = self._music end
+	if self._camDefaultX ~= nil then scratchExtra.camDefaultX = self._camDefaultX end
+	if self._camDefaultY ~= nil then scratchExtra.camDefaultY = self._camDefaultY end
+	if self._camDefaultZoom ~= nil then scratchExtra.camDefaultZoom = self._camDefaultZoom end
 	scratchExtra.objects       = resolveFlatList(self._objects, self._objectOrder)
 	scratchExtra.emitters      = resolveFlatList(self._emitters, self._emitterOrder)
 	scratchExtra.interactables = resolveFlatList(self._interactables, self._interactableOrder)
 	scratchExtra.exits         = resolveFlatList(self._exits, self._exitOrder)
 	scratchExtra.decals        = resolveDecalList(self, self._decalOrder, docToCompiledIndex)
 	scratchExtra.sounds        = resolveFlatList(self._sounds, self._soundOrder)
+	scratchExtra.camcues       = resolveFlatList(self._camcues, self._camcueOrder)
 	-- Rides SectorMapBuilder:Compile(extra)'s verbatim key merge — no builder,
 	-- validator or SectorMap change is needed for this to reach the renderers
 	-- as map.data.surfaceTiles.
@@ -1360,6 +1470,9 @@ function SectorDocument:Serialize(): string
 	if self._spawnX ~= nil then extra.spawnX = self._spawnX end
 	if self._spawnY ~= nil then extra.spawnY = self._spawnY end
 	if self._spawnAngle ~= nil then extra.spawnAngle = self._spawnAngle end
+	if self._camDefaultX ~= nil then extra.camDefaultX = self._camDefaultX end
+	if self._camDefaultY ~= nil then extra.camDefaultY = self._camDefaultY end
+	if self._camDefaultZoom ~= nil then extra.camDefaultZoom = self._camDefaultZoom end
 	if #self._objectOrder > 0 then extra.objects = serializeOrderedList(self._objects, self._objectOrder) end
 	if #self._emitterOrder > 0 then extra.emitters = serializeOrderedList(self._emitters, self._emitterOrder) end
 	if #self._interactableOrder > 0 then
@@ -1368,6 +1481,7 @@ function SectorDocument:Serialize(): string
 	if #self._exitOrder > 0 then extra.exits = serializeOrderedList(self._exits, self._exitOrder) end
 	if #self._decalOrder > 0 then extra.decals = serializeOrderedList(self._decals, self._decalOrder) end
 	if #self._soundOrder > 0 then extra.sounds = serializeOrderedList(self._sounds, self._soundOrder) end
+	if #self._camcueOrder > 0 then extra.camcues = serializeOrderedList(self._camcues, self._camcueOrder) end
 	-- nil (nothing painted) leaves the key off entirely, so every map authored
 	-- before surface tiles existed re-exports byte-identically.
 	extra.surfaceTiles = surfaceTilesPayload(self)

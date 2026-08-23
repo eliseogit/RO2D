@@ -164,6 +164,35 @@ local function blendTexel(dst, dO, src, so, a)
 		(buffer.readu8(src, so + 2) * a + buffer.readu8(dst, dO + 2) * ia) // 255)
 end
 
+-- Blits `src` (a tileSource result) into `buf` over the world-space cell
+-- rect [cellX0,cellX0+cellW) x [cellY0,cellY0+cellH), already clipped to
+-- this slice's [pxA,pxB] x [pyA,pyB]. Same three-way alpha split (opaque
+-- overwrite / blended / untouched) as every other blit in this file, pulled
+-- out specifically so the loose-cell (unclipped) pass's background AND
+-- foreground blits share one implementation instead of duplicating the
+-- per-pixel loop a third time.
+local function blitCellTexture(buf, w, x0, y0, cellX0, cellY0, cellW, cellH, pxA, pxB, pyA, pyB, src)
+	local kx, ky = src.tw / cellW, src.th / cellH
+	for py = pyA, pyB do
+		local vy = math.floor(((y0 + py) - cellY0) * ky)
+		if vy >= src.th then vy = src.th - 1 end
+		local srcRow = (src.ry + vy) * src.w
+		local rowOff = py * w * 4
+		for px = pxA, pxB do
+			local u = math.floor(((x0 + px) - cellX0) * kx)
+			if u >= src.tw then u = src.tw - 1 end
+			local so = (srcRow + src.rx + u) * 4
+			local a = buffer.readu8(src.buf, so + 3)
+			local dO = rowOff + px * 4
+			if a == 255 then
+				buffer.writeu32(buf, dO, buffer.readu32(src.buf, so))
+			elseif a > 0 then
+				blendTexel(buf, dO, src.buf, so, a)
+			end
+		end
+	end
+end
+
 -- Solid-color pseudo-texture for fetch failures.
 local function solidTexture(color)
 	local buf = buffer.create(4)
@@ -174,10 +203,64 @@ local function solidTexture(color)
 	return { buf = buf, w = 1, h = 1 }
 end
 
+-- SectorTopDown's own coordinate-frame bounds: map.bounds (sector LINEDEF
+-- geometry only — see SectorMap.luau) expanded to cover every UNCLIPPED
+-- floor cell's full extent. Unclipped cells are deliberately painted outside
+-- their sector (window ledges, overhangs, decorative borders — see the
+-- surface-painting docs), so if this view's container/slice grid stayed
+-- sized to map.bounds, those cells would fall entirely outside the raster's
+-- own coordinate space: not drawn wrong, never drawn at all, leaving flat
+-- black wherever nothing else is behind the canvas. Deliberately NOT applied
+-- to map.bounds itself — the blockmap, collision, the native 3-D world and
+-- the minimap all key off that, and none of them should grow because of a
+-- purely 2-D decorative tile.
+local function computeRasterBounds(map)
+	local b = map.bounds
+	local minX, minY, maxX, maxY = b.Min.X, b.Min.Y, b.Max.X, b.Max.Y
+	local painted = map.data.surfaceTiles and map.data.surfaceTiles.floor
+	if painted then
+		for _, rec in ipairs(painted) do
+			if rec.unclipped then
+				local set = Tileset.Get(rec.set)
+				if set then
+					local cw, ch = Tileset.CellSize(set)
+					local x0, y0 = rec.cx * cw, rec.cy * ch
+					local x1, y1 = x0 + cw, y0 + ch
+					if x0 < minX then minX = x0 end
+					if y0 < minY then minY = y0 end
+					if x1 > maxX then maxX = x1 end
+					if y1 > maxY then maxY = y1 end
+				end
+			end
+		end
+	end
+	return Rect.new(minX, minY, maxX, maxY)
+end
+
+-- Converts a world-space CENTER point — what the player follows, what a
+-- CameraDirector world-point target is authored in, what map.data.spawnX/Y
+-- and camDefaultX/Y mean — into the viewport's top-left corner in
+-- self._camX/_camY space. Shared by the initial LoadMap snap, ordinary
+-- per-frame follow, and SetCameraOverride, so a CameraDirector override
+-- can't drift from what "centered on this point" means anywhere else in
+-- this file — the bug this fixed: SetCameraOverride used to take its x,y
+-- AS self._camX/_camY directly (a top-left corner), while CameraDirector's
+-- PanTo targets are authored as plain world points (the camcue's own
+-- x,y) — so a pan landed with the TARGET pinned to the screen's top-left
+-- corner instead of centered, correct-by-luck only in FP, where the camera
+-- position genuinely IS the eye's world point with no such conversion.
+local function clampToViewport(bounds, zoom, centerX, centerY)
+	local viewW = CANVAS_W / zoom
+	local viewH = CANVAS_H / zoom
+	local camX = math.clamp(centerX - viewW / 2, bounds.Min.X, math.max(bounds.Min.X, bounds.Max.X - viewW))
+	local camY = math.clamp(centerY - viewH / 2, bounds.Min.Y, math.max(bounds.Min.Y, bounds.Max.Y - viewH))
+	return camX, camY
+end
+
 -- Rasterizes the map into EditableImage slices inside the container. Runs in
 -- the caller's (spawned) thread; `gen` guards against a map switch mid-build.
 local function buildRaster(self, map, gen)
-	local bounds = map.bounds
+	local bounds = self._bounds
 	local minX, minY = bounds.Min.X, bounds.Min.Y
 	local mapW = bounds.Max.X - minX
 	local mapH = bounds.Max.Y - minY
@@ -349,7 +432,14 @@ local function buildRaster(self, map, gen)
 			local h  = math.min(SLICE_MAX, minY + mapH - y0)
 			local buf = buffer.create(w * h * 4)
 
-			-- Void base: wall texture tiled across the slice.
+			-- Void base: wall texture tiled across the WHOLE slice (including
+			-- the expansion strip added purely so unclipped tiles have
+			-- somewhere to render — see computeRasterBounds). REVERTED the
+			-- map.bounds-only clip tried here 2026-08-19: it made any GAP
+			-- between scattered/sparse unclipped tiles (not a solid fill)
+			-- show pure black instead of a consistent void backdrop, which
+			-- broke more than it fixed. See surface-painting-system memory
+			-- for the full back-and-forth before reaching for this again.
 			do
 				local t = voidTex
 				local sx = t.w / TILE_PX
@@ -479,29 +569,37 @@ local function buildRaster(self, map, gen)
 				local pyA = math.max(cellY0, y0) - y0
 				local pyB = math.min(cellY0 + grp.cellH - 1, y0 + h - 1) - y0
 				if pxB >= pxA and pyB >= pyA then
-					-- Shaded by its ANCHOR sector, so an overhanging cell reads at
-					-- the same brightness as the floor it continues from.
-					local src = tileSource(grp, rec, shadeFor(rec.sectorIndex))
-					if src then
-						local kx, ky = src.tw / grp.cellW, src.th / grp.cellH
-						for py = pyA, pyB do
-							local vy = math.floor(((y0 + py) - cellY0) * ky)
-							if vy >= src.th then vy = src.th - 1 end
-							local srcRow = (src.ry + vy) * src.w
-							local rowOff = py * w * 4
-							for px = pxA, pxB do
-								local u = math.floor(((x0 + px) - cellX0) * kx)
-								if u >= src.tw then u = src.tw - 1 end
-								local so = (srcRow + src.rx + u) * 4
-								local a = buffer.readu8(src.buf, so + 3)
-								local dO = rowOff + px * 4
-								if a == 255 then
-									buffer.writeu32(buf, dO, buffer.readu32(src.buf, so))
-								elseif a > 0 then
-									blendTexel(buf, dO, src.buf, so, a)
-								end
+					-- Shaded by its ANCHOR sector, so an overhanging cell (and
+					-- whatever's behind it) reads at the same brightness as the
+					-- floor it continues from.
+					local shade = shadeFor(rec.sectorIndex)
+					-- Background, if any, composites FIRST — underneath the
+					-- foreground, over the exact same cell footprint regardless
+					-- of what cell size ITS OWN tileset was designed for (scaled
+					-- via the foreground's grp.cellW/cellH below, same as the
+					-- foreground itself already is). Resolved and nil-checked
+					-- explicitly here, mirroring the foreground's own bucketing
+					-- gate (`if rec.sectorIndex and set then`, above) — that gate
+					-- is what keeps a cell with a renamed/deleted tileset from
+					-- ever reaching tileSource in the first place; this call site
+					-- sits outside that bucketing, so skipping the check would
+					-- let one bad `bg.set` reference hard-error tileSource mid-
+					-- slice and take down the WHOLE raster build, not just this
+					-- one cell's background.
+					if rec.bg then
+						local bgSet = Tileset.Get(rec.bg.set)
+						if bgSet then
+							local bgSrc = tileSource({ set = bgSet }, rec.bg, shade)
+							if bgSrc then
+								blitCellTexture(buf, w, x0, y0, cellX0, cellY0,
+									grp.cellW, grp.cellH, pxA, pxB, pyA, pyB, bgSrc)
 							end
 						end
+					end
+					local src = tileSource(grp, rec, shade)
+					if src then
+						blitCellTexture(buf, w, x0, y0, cellX0, cellY0,
+							grp.cellW, grp.cellH, pxA, pxB, pyA, pyB, src)
 					end
 				end
 			end
@@ -532,8 +630,9 @@ end
 function SectorTopDown:LoadMap(map)
 	self._gen += 1
 	local gen = self._gen
-	self._map  = map
-	self._zoom = map.data.zoom2d or 2
+	self._map    = map
+	self._bounds = computeRasterBounds(map)
+	self._zoom = map.data.camDefaultZoom or map.data.zoom2d or 2
 	for _, s in ipairs(self._slices) do
 		s.img:Destroy()
 		s.label:Destroy()
@@ -552,7 +651,7 @@ function SectorTopDown:LoadMap(map)
 		self._player = nil
 	end
 
-	local bounds = map.bounds
+	local bounds = self._bounds
 	local mapW = bounds.Max.X - bounds.Min.X
 	local mapH = bounds.Max.Y - bounds.Min.Y
 	-- Old CameraController convention: the container spans the whole map,
@@ -599,13 +698,16 @@ function SectorTopDown:LoadMap(map)
 	player.Parent                 = self._container
 	self._player = player
 
-	-- Snap the camera onto the spawn immediately (no cross-map pan).
-	local viewW = CANVAS_W / self._zoom
-	local viewH = CANVAS_H / self._zoom
-	self._camX = math.clamp((map.data.spawnX or 0) - viewW / 2,
-		bounds.Min.X, math.max(bounds.Min.X, bounds.Max.X - viewW))
-	self._camY = math.clamp((map.data.spawnY or 0) - viewH / 2,
-		bounds.Min.Y, math.max(bounds.Min.Y, bounds.Max.Y - viewH))
+	-- Snap the camera onto the spawn immediately (no cross-map pan) — unless
+	-- the map authored a default camera pose (SectorDocument:SetDefaultCameraPose),
+	-- in which case start THERE instead: the existing exponential CAM_LERP
+	-- follow in Update() then eases onto the player for free, producing an
+	-- establishing shot with no new motion code. Same clamp expression either
+	-- way, so an authored default outside the map extent can't show void past
+	-- the raster edge.
+	local startX = map.data.camDefaultX or map.data.spawnX or 0
+	local startY = map.data.camDefaultY or map.data.spawnY or 0
+	self._camX, self._camY = clampToViewport(bounds, self._zoom, startX, startY)
 
 	task.spawn(buildRaster, self, map, gen)
 end
@@ -729,16 +831,13 @@ end
 function SectorTopDown:Update(dt, px, py, facing, moving, spriteStates)
 	local map = self._map
 	if not map then return end
-	local bounds = map.bounds
+	local bounds = self._bounds
 	local minX, minY = bounds.Min.X, bounds.Min.Y
 	local mapW = bounds.Max.X - minX
 	local mapH = bounds.Max.Y - minY
 
 	-- Camera: exponential follow, clamped to the map rect (old math).
-	local viewW = CANVAS_W / self._zoom
-	local viewH = CANVAS_H / self._zoom
-	local targetX = math.clamp(px - viewW / 2, minX, math.max(minX, bounds.Max.X - viewW))
-	local targetY = math.clamp(py - viewH / 2, minY, math.max(minY, bounds.Max.Y - viewH))
+	local targetX, targetY = clampToViewport(bounds, self._zoom, px, py)
 	local factor = math.min(CAM_LERP * dt, 1)
 	self._camX += (targetX - self._camX) * factor
 	self._camY += (targetY - self._camY) * factor
@@ -794,6 +893,47 @@ function SectorTopDown:Update(dt, px, py, facing, moving, spriteStates)
 	end
 
 	renderOverlay(self, px, py)
+end
+
+-- Substitutes an externally-computed pose (CameraDirector) for this frame's
+-- camera. `centerX,centerY` is a world-space CENTER point — the SAME
+-- convention Update()'s own px,py follow target uses (and what a camcue's
+-- authored x,y means) — converted to the viewport's top-left corner via the
+-- shared clampToViewport, not taken as self._camX/_camY directly. Called
+-- AFTER Update() specifically so it isn't immediately overwritten by the
+-- exponential follow Update() just computed — Update() still runs every
+-- frame regardless of an active override, since the player sprite, object
+-- sprites and darkness overlay all key off the real px,py, never off the
+-- camera. zoom is optional: nil leaves self._zoom untouched, matching
+-- CameraDirector's own "only channels the active pan engaged are non-nil"
+-- contract — an FP-only cue never touches 2-D zoom.
+function SectorTopDown:SetCameraOverride(centerX: number, centerY: number, zoom: number?)
+	local map = self._map
+	if not map then return end
+	local bounds = self._bounds
+	if zoom and zoom ~= self._zoom then
+		self._zoom = zoom
+		-- Container SIZE only changes with zoom (Position changes every
+		-- frame regardless, below) — LoadMap is the only other place this
+		-- exact formula appears.
+		local mapW = bounds.Max.X - bounds.Min.X
+		local mapH = bounds.Max.Y - bounds.Min.Y
+		self._container.Size = UDim2.fromScale(mapW / CANVAS_W * self._zoom, mapH / CANVAS_H * self._zoom)
+	end
+	self._camX, self._camY = clampToViewport(bounds, self._zoom, centerX, centerY)
+	self._container.Position = UDim2.fromScale(
+		-(self._camX - bounds.Min.X) * self._zoom / CANVAS_W,
+		-(self._camY - bounds.Min.Y) * self._zoom / CANVAS_H
+	)
+end
+
+-- No-op by design, kept for symmetry/clarity at the GameManager call site.
+-- Once GameManager stops calling SetCameraOverride, the next Update() simply
+-- resumes its own exponential follow from wherever the override left
+-- self._camX/_camY — and by the time CameraDirector reports inactive, its
+-- own Follow() release has already blended exactly onto the live player, so
+-- there is nothing left to snap or reset here.
+function SectorTopDown:ClearCameraOverride()
 end
 
 function SectorTopDown:Destroy()

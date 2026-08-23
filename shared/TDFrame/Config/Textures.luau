@@ -12,8 +12,28 @@
 -- `self._sprites[obj.type]`), not an asset id. Don't conflate the two pickers.
 --
 -- FIELDS:
---   name   (string) display name shown in the picker menu
---   asset  (string) rbxassetid:// texture id
+--   name    (string) display name shown in the picker menu
+--   asset   (string) rbxassetid:// texture id
+--   imageW, imageH  (number, OPTIONAL) the texture's real pixel dimensions.
+--     Declaring BOTH makes this entry paintable as a whole floor/ceiling/
+--     wall tile from the level editor's Textures tab (Core/Tileset.luau's
+--     Tileset.FromTexture synthesizes a real single-tile tileset from
+--     them) — the SAME declaration a Config/Tilesets.luau entry already
+--     needs, and for the same reason: nothing in this pipeline can learn an
+--     image's real pixel size on its own. Leaving them unset changes
+--     nothing about this entry's existing uses (sector floorTex/ceilTex/
+--     wallTex, edge wallTex, decal tex) — it just isn't offered as a
+--     paintable tile yet.
+--   cellW, cellH  (number, OPTIONAL) world px per painted cell, default 16
+--     (the standard tile footprint) if omitted. Only meaningful alongside
+--     imageW/imageH.
+--
+-- Also needs a shared/TDFrame/TileSurfaces/@texture_<key>.model.json
+-- template before it renders correctly in first person — same requirement
+-- and same reason (SurfaceAppearance.ColorMap is Plugin-security) a
+-- Tilesets.luau entry already has. `tools/settileids.py --texture` writes
+-- an entry's imageW/imageH/id and its template together; see
+-- tools/README.md for the full workflow.
 --
 -- Seeded with the two real texture ids currently in use (previously
 -- hand-copied as local constants independently in SectorFlat.luau/
@@ -30,6 +50,11 @@ Textures["brown_wooden_wall"] = {
 Textures["Wooden Floor"] = {
 	name  = "Wooden Floor",
 	asset = "rbxassetid://120460518749172",
+}
+
+Textures["SchoolMap Wooden Floor"] = {
+	name  = "SchoolMap Wooden Floor",
+	asset = "rbxassetid://74757030779562",
 }
 
 return Textures

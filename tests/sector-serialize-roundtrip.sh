@@ -49,7 +49,10 @@ doc:AddInteractable({ x = 2, y = 2, dialogue = { "hi", "there" } })
 doc:AddExit({ x = 1, y = 1, targetMap = "Other", spawnX = 3, spawnY = 3 })
 doc:AddDecal({ surface = "floor", sectorId = sid, x = 20, y = 20, width = 8, height = 8, tex = "d" })
 doc:AddSound({ x = 30, y = 30, sound = "test_loop", volume = 0.8, radius = 6 })
+doc:AddCamCue({ x = 40, y = 40, radius = 4, targetX = 50, targetY = 50, duration = 1.5,
+	zoom = 3, holdSeconds = 2, returnDuration = 0.6, freezePlayer = true })
 doc:SetMusic("music_theme_a")
+doc:SetDefaultCameraPose(12, 14, 2.5)
 -- Painted surface tiles, deliberately authored OUT of sorted order and with a
 -- default-valued rot/flip on one of them: the round trip has to prove both the
 -- deterministic re-ordering and the default-normalization survive a real
@@ -63,6 +66,8 @@ doc:PaintFloorTile(sid, 1, 0, { set = "interior", tile = "wood_v" })
 -- on the outer-loop cell has to survive too — a nil that came back as 0 would
 -- silently re-address the cell onto a hole loop.
 doc:PaintFloorTile(sid, 4, 1, { set = "interior", tile = "wood_h", unclipped = true })
+-- Background layer on that same unclipped cell — the case it exists for.
+doc:PaintFloorBackground(sid, 4, 1, { set = "interior", tile = "wood_v", rot = 180 })
 doc:PaintCeilingTile(sid, 2, 0, { set = "interior", tile = "stone_rough", flipY = true })
 doc:PaintCeilingTile(sid, 0, 0, { set = "interior", tile = "floor_tiled", rot = 0 })
 doc:PaintWallTile(sid, nil, 2, "mid", 1, 0, { set = "interior", tile = "wood_h", rot = 180 })
@@ -122,11 +127,22 @@ check(#RoundTripData.sounds == 1 and RoundTripData.sounds[1].sound == "test_loop
 	and RoundTripData.sounds[1].volume == 0.8 and RoundTripData.sounds[1].radius == 6,
 	"roundtrip: sound entities survive Serialize()")
 check(RoundTripData.music == "music_theme_a", "roundtrip: the per-map music key survives Serialize()")
+check(#RoundTripData.camcues == 1 and RoundTripData.camcues[1].targetX == 50
+	and RoundTripData.camcues[1].duration == 1.5 and RoundTripData.camcues[1].holdSeconds == 2
+	and RoundTripData.camcues[1].freezePlayer == true,
+	"roundtrip: camera cue entities survive Serialize()")
+check(RoundTripData.camDefaultX == 12 and RoundTripData.camDefaultY == 14 and RoundTripData.camDefaultZoom == 2.5,
+	"roundtrip: the default camera pose survives Serialize()")
 
 local tiles = RoundTripData.surfaceTiles and RoundTripData.surfaceTiles.floor
 check(tiles ~= nil and #tiles == 4, "roundtrip: painted floor tiles survive Serialize()")
 check(tiles and tiles[4].unclipped == true and tiles[4].cx == 4,
 	"roundtrip: the unclipped flag survives a real reload")
+check(tiles and tiles[4].bg ~= nil and tiles[4].bg.set == "interior"
+	and tiles[4].bg.tile == "wood_v" and tiles[4].bg.rot == 180,
+	"roundtrip: a floor cell's background layer survives a real reload")
+check(tiles and tiles[1].bg == nil,
+	"roundtrip: a cell with no background carries no bg field at all")
 check(tiles and tiles[1].unclipped == nil,
 	"roundtrip: ordinary cells still carry no unclipped field, so old maps re-export unchanged")
 check(tiles and tiles[1].cx == 0 and tiles[1].cy == 0

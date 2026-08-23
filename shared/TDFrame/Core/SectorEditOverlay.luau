@@ -75,6 +75,7 @@ local ENTITY_SETTER = {
 	exit         = "SetExit",
 	decal        = "SetDecal",
 	sound        = "SetSound",
+	camcue       = "SetCamCue",
 }
 
 -- Per-kind getter, mirroring ENTITY_SETTER — used to seed a drag's ghost
@@ -87,6 +88,7 @@ local ENTITY_GETTER = {
 	exit         = "GetExit",
 	decal        = "GetDecal",
 	sound        = "GetSound",
+	camcue       = "GetCamCue",
 }
 
 -- Per-kind adder, mirroring ENTITY_SETTER/ENTITY_GETTER — used by Paste to
@@ -99,16 +101,18 @@ local ENTITY_ADDER = {
 	exit         = "AddExit",
 	decal        = "AddDecal",
 	sound        = "AddSound",
+	camcue       = "AddCamCue",
 }
 
--- Per-kind base color for flat-entity icons (object/emitter/interactable/exit/decal/sound).
+-- Per-kind base color for flat-entity icons (object/emitter/interactable/exit/decal/sound/camcue).
 local ENTITY_COLORS = {
 	object       = Color3.fromRGB(80, 220, 230),   -- cyan
 	emitter      = Color3.fromRGB(255, 170, 60),    -- warm orange, matches its light intent
 	interactable = Color3.fromRGB(230, 90, 220),    -- magenta
 	exit         = Color3.fromRGB(230, 70, 70),     -- red
 	decal        = Color3.fromRGB(150, 150, 150),   -- gray
-	sound        = Color3.fromRGB(140, 120, 255),   -- violet, distinct from all five
+	sound        = Color3.fromRGB(140, 120, 255),   -- violet
+	camcue       = Color3.fromRGB(90, 255, 160),    -- mint green, distinct from all six
 }
 
 -- Grid step in world px, doubling from one tile (16px) until its on-screen
@@ -348,6 +352,7 @@ function SectorEditOverlay.new(canvas, topDown, onCommit)
 		-- the camera+generation the current labels were built for, and the whole
 		-- pass is skipped while it still matches.
 		_tileLabels = {},
+		_tileBgLabels = {},  -- pooled per-cell background preview labels, see _drawTiles
 		_tileGen = 0,
 		_tileDrawKey = nil,
 		_conns = {},
@@ -405,10 +410,14 @@ function SectorEditOverlay:GetPaintTile(): (string?, string?)
 	return self._paintSet, self._paintTile
 end
 
--- layer: "floor" | "ceiling" | "wall". Bumps the painted-cell generation
--- because the 2-D overlay draws whichever FLAT layer is active — switching to
--- ceilings has to swap the visible art, not leave the floor's showing.
-local PAINT_LAYERS = { floor = true, ceiling = true, wall = true }
+-- layer: "floor" | "ceiling" | "wall" | "floorbg". Bumps the painted-cell
+-- generation because the 2-D overlay draws whichever FLAT layer is active —
+-- switching to ceilings has to swap the visible art, not leave the floor's
+-- showing. "floorbg" paints the tile BEHIND an existing floor cell's own
+-- tile (see SectorDocument:PaintFloorBackground) — it shares the floor
+-- cell grid and the same brush state as every other layer, just routes to
+-- a different write target; see _paintCell/_eyedropCell below.
+local PAINT_LAYERS = { floor = true, ceiling = true, wall = true, floorbg = true }
 
 function SectorEditOverlay:SetPaintLayer(layer: string)
 	if not PAINT_LAYERS[layer] or layer == self._paintLayer then return end
@@ -421,10 +430,11 @@ function SectorEditOverlay:GetPaintLayer(): string
 	return self._paintLayer
 end
 
--- Cycles floor -> ceiling -> wall -> floor. The keybind's whole implementation,
--- kept here so the order is defined once rather than in the key handler.
+-- Cycles floor -> ceiling -> wall -> floorbg -> floor. The keybind's whole
+-- implementation, kept here so the order is defined once rather than in the
+-- key handler.
 function SectorEditOverlay:CyclePaintLayer(): string
-	local order = { floor = "ceiling", ceiling = "wall", wall = "floor" }
+	local order = { floor = "ceiling", ceiling = "wall", wall = "floorbg", floorbg = "floor" }
 	self:SetPaintLayer(order[self._paintLayer] or "floor")
 	return self._paintLayer
 end
@@ -510,6 +520,17 @@ function SectorEditOverlay:_tileUnchanged(cur): boolean
 		and (cur.unclipped or false) == self._paintUnclipped
 end
 
+-- _tileUnchanged's counterpart for the "floorbg" layer — `cur` here is a
+-- cell's OWN `.bg` sub-table (or nil), not the cell record itself, since a
+-- background has no `unclipped` concept of its own to compare.
+function SectorEditOverlay:_bgUnchanged(cur): boolean
+	return cur ~= nil
+		and cur.set == self._paintSet and cur.tile == self._paintTile
+		and (cur.rot or 0) == self._paintRot
+		and (cur.flipX or false) == self._paintFlipX
+		and (cur.flipY or false) == self._paintFlipY
+end
+
 function SectorEditOverlay:_brushDef()
 	return {
 		set = self._paintSet, tile = self._paintTile,
@@ -523,6 +544,28 @@ end
 -- nothing skips its commit entirely.
 function SectorEditOverlay:_paintCell(wx: number, wy: number, erase: boolean): boolean
 	local layer = self._paintLayer
+	if layer == "floorbg" then
+		-- Always addresses the FLOOR cell grid — a background rides behind
+		-- a floor cell's own tile, there is no separate cx/cy space for it.
+		-- `outside` doesn't matter here the way it does for "floor" below:
+		-- requiring an existing foreground cell (checked via GetSurfaceTile)
+		-- is a strictly stronger gate that already covers both the clipped
+		-- and unclipped cases.
+		local sectorId, cx, cy = self:_cellAt(wx, wy)
+		if not sectorId then return false end
+		if erase then
+			local removed = self._doc:EraseFloorBackground(sectorId, cx, cy)
+			if removed then self._tileGen += 1 end
+			return removed
+		end
+		if not self._paintTile then return false end
+		local cur = self._doc:GetSurfaceTile("floor", sectorId, cx, cy)
+		if not cur then return false end  -- no foreground tile to back yet
+		if self:_bgUnchanged(cur.bg) then return false end
+		local ok = self._doc:PaintFloorBackground(sectorId, cx, cy, self:_brushDef())
+		if ok then self._tileGen += 1 end
+		return ok
+	end
 	if layer ~= "floor" and layer ~= "ceiling" then return false end
 	local sectorId, cx, cy, _, outside = self:_cellAt(wx, wy)
 	if not sectorId then return false end
@@ -682,6 +725,13 @@ end
 -- flat layer.
 function SectorEditOverlay:_eyedropCell(wx: number, wy: number)
 	local layer = self._paintLayer
+	if layer == "floorbg" then
+		local sectorId, cx, cy = self:_cellAt(wx, wy)
+		if not sectorId then return end
+		local cur = self._doc:GetSurfaceTile("floor", sectorId, cx, cy)
+		self:_adoptTile(cur and cur.bg)
+		return
+	end
 	if layer ~= "floor" and layer ~= "ceiling" then return end
 	local sectorId, cx, cy = self:_cellAt(wx, wy)
 	if not sectorId then return end
@@ -978,6 +1028,7 @@ function SectorEditOverlay:_pickPrecise(wx: number, wy: number, tol: number)
 		{ kind = "interactable", entities = self._doc:Interactables() },
 		{ kind = "exit", entities = self._doc:Exits() },
 		{ kind = "sound", entities = self._doc:Sounds() },
+		{ kind = "camcue", entities = self._doc:CamCues() },
 	}) do
 		local eid = SectorEditPicking2D.NearestFlat(entry.entities, wx, wy, tol)
 		if eid then
@@ -1157,8 +1208,8 @@ end
 -- (those two keys are claimed by Roblox's default camera zoom bindings and
 -- can't reliably reach this module's own InputBegan connection, so
 -- GameManager binds them at a higher priority and calls straight in here).
-function SectorEditOverlay:CreateAtMouse(kind: string)
-	self:_createAtMouse(kind)
+function SectorEditOverlay:CreateAtMouse(kind: string, texOverride: string?)
+	self:_createAtMouse(kind, texOverride)
 end
 
 -- Instant point-entity creation at the current mouse position — object/
@@ -1166,7 +1217,13 @@ end
 -- supplies the per-kind field defaults). Selects the new entity immediately
 -- so the already-visible property panel shows it for follow-up edits, then
 -- commits through the same safe pipeline every other edit uses.
-function SectorEditOverlay:_createAtMouse(kind: string)
+--
+-- texOverride (decal only): the texture the new decal uses, in place of
+-- inheriting the surface's own floorTex/wallTex — set by the palette's
+-- Decals section (SectorTilePalette) when the user picked a specific
+-- texture/sprite before creating. nil (every other call site, including
+-- the `5` keybind) preserves today's inherit-from-surface behavior exactly.
+function SectorEditOverlay:_createAtMouse(kind: string, texOverride: string?)
 	local wx, wy = self:_mouseWorldPos()
 	local doc = self._doc
 	local newId
@@ -1180,6 +1237,8 @@ function SectorEditOverlay:_createAtMouse(kind: string)
 		newId = doc:AddExit(SectorEditDefaults.Exit(wx, wy))
 	elseif kind == "sound" then
 		newId = doc:AddSound(SectorEditDefaults.Sound(wx, wy))
+	elseif kind == "camcue" then
+		newId = doc:AddCamCue(SectorEditDefaults.CamCue(wx, wy))
 	elseif kind == "decal" then
 		-- Edge-proximity checked FIRST (same edge-before-sector-interior
 		-- precision order _pickPrecise already uses) — a wall decal is only
@@ -1197,14 +1256,15 @@ function SectorEditOverlay:_createAtMouse(kind: string)
 			-- No aim-height concept exists in 2-D (unlike FP's real hit.z) —
 			-- default to vertically centering on the sector's own wall height.
 			local v0 = (sec.ceilZ - sec.floorZ) / 2 - height / 2
-			newId = doc:AddDecal(SectorEditDefaults.DecalWall(eSectorId, eHoleIndex, ePos, u0, v0, sec.wallTex))
+			newId = doc:AddDecal(SectorEditDefaults.DecalWall(
+				eSectorId, eHoleIndex, ePos, u0, v0, texOverride or sec.wallTex))
 		else
 			local sectorId = SectorEditPicking2D.SectorAt(doc, wx, wy)
 			if not sectorId then
 				warn("[TDFrame] can't place a decal: cursor isn't over any sector or wall")
 				return
 			end
-			local floorTex = doc:GetSector(sectorId).floorTex
+			local floorTex = texOverride or doc:GetSector(sectorId).floorTex
 			newId = doc:AddDecal(SectorEditDefaults.Decal(wx, wy, sectorId, floorTex))
 		end
 	end
@@ -1783,7 +1843,7 @@ function SectorEditOverlay:_drawTiles(camX, camY, zoom)
 	if key == self._tileDrawKey then return end
 	self._tileDrawKey = key
 
-	local present = {}
+	local present, presentBg = {}, {}
 	-- Top-left-anchored camera — see SectorEditPicking2D.ViewBounds. Computing
 	-- this inline as camX +/- viewW/2 (a centered camera) is what made painted
 	-- cells vanish past the middle of the screen.
@@ -1803,6 +1863,55 @@ function SectorEditOverlay:_drawTiles(camX, camY, zoom)
 				-- covers it again (see ValidateTiles' "report, don't delete").
 				if rec.unclipped or SectorEditPicking2D.SectorAt(self._doc, ccx, ccy) == rec.sectorId then
 					local lk = rec.sectorId .. ":" .. rec.cx .. ":" .. rec.cy
+					local sx, sy = SectorEditPicking2D.WorldToScreen(camX, camY, zoom, x0, y0)
+					local ex, ey = SectorEditPicking2D.WorldToScreen(camX, camY, zoom, x1, y1)
+					local pos, size = scalePos(sx, sy), scaleSize(ex - sx, ey - sy)
+
+					-- Background layer (floor only — see
+					-- SectorDocument:PaintFloorBackground), drawn BEHIND the
+					-- foreground via a lower ZIndex on a second pooled label,
+					-- same footprint. In-game this is what a transparent
+					-- margin reveals instead of the void; showing it here too
+					-- keeps the editor honest about what the map actually
+					-- looks like, the same reasoning COL_TILE_BASE already
+					-- serves for the no-background case below.
+					local bgSet = layer == "floor" and rec.bg and Tileset.Get(rec.bg.set)
+					if bgSet then
+						local bgLabel = self._tileBgLabels[lk]
+						if not bgLabel then
+							bgLabel = Instance.new("ImageLabel")
+							bgLabel.Name                   = "TileBg_" .. lk
+							bgLabel.BackgroundTransparency = 1
+							bgLabel.BorderSizePixel        = 0
+							bgLabel.ScaleType              = Enum.ScaleType.Stretch
+							bgLabel.ResampleMode           = Enum.ResamplerMode.Pixelated
+							bgLabel.ZIndex                 = 61
+							bgLabel.Parent                 = self._container
+							self._tileBgLabels[lk] = bgLabel
+						end
+						bgLabel.Position = pos
+						bgLabel.Size     = size
+						if Tileset.IsPlaceholder(bgSet) then
+							bgLabel.Image                  = ""
+							bgLabel.BackgroundTransparency = 0
+							bgLabel.BackgroundColor3       = Color3.fromHSV(Tileset.PlaceholderHSV(rec.bg.tile))
+						else
+							local bpx, bpy, bpw, bph = Tileset.PixelRect(bgSet, rec.bg.tile)
+							if bpx then
+								bgLabel.Image                  = bgSet.image
+								bgLabel.ImageRectOffset        = Vector2.new(bpx, bpy)
+								bgLabel.ImageRectSize          = Vector2.new(bpw, bph)
+								bgLabel.BackgroundTransparency = 0
+								bgLabel.BackgroundColor3       = COL_TILE_BASE
+							else
+								bgLabel.Image                  = ""
+								bgLabel.BackgroundTransparency = 0
+								bgLabel.BackgroundColor3       = Color3.fromRGB(255, 0, 255)
+							end
+						end
+						presentBg[lk] = true
+					end
+
 					local label = self._tileLabels[lk]
 					if not label then
 						label = Instance.new("ImageLabel")
@@ -1815,10 +1924,8 @@ function SectorEditOverlay:_drawTiles(camX, camY, zoom)
 						label.Parent                 = self._container
 						self._tileLabels[lk] = label
 					end
-					local sx, sy = SectorEditPicking2D.WorldToScreen(camX, camY, zoom, x0, y0)
-					local ex, ey = SectorEditPicking2D.WorldToScreen(camX, camY, zoom, x1, y1)
-					label.Position = scalePos(sx, sy)
-					label.Size     = scaleSize(ex - sx, ey - sy)
+					label.Position = pos
+					label.Size     = size
 					if Tileset.IsPlaceholder(set) then
 						-- No artwork yet: the hashed swatch stands in, matching
 						-- what the palette shows for the same tile.
@@ -1831,17 +1938,27 @@ function SectorEditOverlay:_drawTiles(camX, camY, zoom)
 							label.Image                  = set.image
 							label.ImageRectOffset        = Vector2.new(px, py)
 							label.ImageRectSize          = Vector2.new(pw, ph)
-							-- Opaque floor-toned base BEHIND the tile art, not a
-							-- transparent one. Tiles that intentionally cover only
-							-- part of their cell — cliff edges, corners, side
-							-- blocks — are authored with a transparent margin, and
-							-- over this overlay's black background that margin
-							-- reads as a black hole punched in the floor. In game
-							-- the same margin reveals the sector's floor texture,
-							-- so standing in for it here keeps the editor honest
-							-- about what the map will actually look like.
-							label.BackgroundTransparency = 0
-							label.BackgroundColor3       = COL_TILE_BASE
+							if bgSet then
+								-- A resolved background is already drawn behind
+								-- this same footprint at a lower ZIndex — let
+								-- ITS art show through the transparent margin
+								-- instead of covering it with the flat stand-in.
+								label.BackgroundTransparency = 1
+							else
+								-- Opaque floor-toned base BEHIND the tile art, not
+								-- a transparent one. Tiles that intentionally
+								-- cover only part of their cell — cliff edges,
+								-- corners, side blocks — are authored with a
+								-- transparent margin, and over this overlay's
+								-- black background that margin reads as a black
+								-- hole punched in the floor. In game the same
+								-- margin reveals the sector's floor texture (or a
+								-- painted background), so standing in for it here
+								-- keeps the editor honest about what the map will
+								-- actually look like.
+								label.BackgroundTransparency = 0
+								label.BackgroundColor3       = COL_TILE_BASE
+							end
 						else
 							-- Tile key not in this atlas (renamed or removed):
 							-- show it as a hard magenta so the mistake is
@@ -1861,6 +1978,12 @@ function SectorEditOverlay:_drawTiles(camX, camY, zoom)
 		if not present[lk] then
 			label:Destroy()
 			self._tileLabels[lk] = nil
+		end
+	end
+	for lk, label in pairs(self._tileBgLabels) do
+		if not presentBg[lk] then
+			label:Destroy()
+			self._tileBgLabels[lk] = nil
 		end
 	end
 end
@@ -2060,6 +2183,7 @@ function SectorEditOverlay:_redraw()
 	drawEntities("interactable", doc:Interactables())
 	drawEntities("exit", doc:Exits())
 	drawEntities("sound", doc:Sounds())
+	drawEntities("camcue", doc:CamCues())
 	do
 		-- Every decal now gets an icon (both surfaces) — wall decals resolve
 		-- via DecalPosition to the center of their placed quad, the same

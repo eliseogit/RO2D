@@ -183,9 +183,9 @@ from the tile era and does not produce a usable format).
 
 1. Run in Studio and press **B** to enter the level editor.
 2. Edit geometry and entities (see the on-screen legend for the full keymap:
-   `V` draw sector, `H` draw hole, `R` draw room, `1`-`6` place object /
-   emitter / interactable / exit / decal / sound, `J` split edge, `C`/`P`
-   copy-paste, `Delete` remove).
+   `V` draw sector, `H` draw hole, `R` draw room, `1`-`7` place object /
+   emitter / interactable / exit / decal / sound / camera cue, `J` split
+   edge, `C`/`P` copy-paste, `Delete` remove).
 3. Press **Y** for Surface Paint to paint per-cell art from a tileset, and
    **L** to cycle which surface the brush writes to (floor / ceiling / wall).
    Floors and ceilings paint in **both views** — drag over the map in 2-D, or
@@ -232,8 +232,17 @@ nearest sector for their height and light. It is a per-cell property, so one map
 mixes both freely. Purely visual either way — painting over void does not create
 floor there, and the player falls straight through.
 
-Unclipped painting is **2-D only**: first person paints by raycasting onto a
-surface, and over void there is nothing to hit.
+Unclipped *painting* is **2-D only**: first person paints by raycasting onto
+a surface, and over void there is nothing to hit. Already-painted unclipped
+cells still *render* in both views — `SectorMeshBuilder` draws them as an
+unclipped quad in FP — it's only the act of creating one that needs 2-D.
+
+An unclipped floor cell can also carry a **background tile**, painted on the
+`L`-cycle's fourth layer (Floor Background) — requires a foreground tile at
+that cell already. It's what shows through that tile's own transparent
+margin instead of the map's flat void fill, and is 2-D-only in the same
+sense: FP has no equivalent "flat backdrop" to replace, since a transparent
+margin there just shows empty space.
 
 **Three layers.** Floor and ceiling cells are addressed by GLOBAL grid
 coordinates (`floor(worldX / cellW)`) plus an owning sector, so reshaping a
@@ -286,6 +295,30 @@ is where it bites.
 the `"editing"` state's registration **and** the `B` keybind that enters it.
 The editor is meant to be structurally absent from a published game, not merely
 hidden.
+
+## Scripted camera control
+
+`Core/CameraDirector.luau` is a pure, view-agnostic camera override shared by
+both 2-D and FP: `PanTo(x, y, duration, opts?)` eases (smoothstep) the camera
+to a map-space point, `Follow(duration)` eases it back onto the live player —
+`duration = 0` is an instant cut either way. `opts` (`zoom?`, `z?`, `lookAtX?`,
+`lookAtY?`) are independent optional channels: only the ones a call actually
+sets are touched, so a 2-D-only pan (`opts.zoom`) never nudges FP eye height,
+and vice versa. It's callable directly from script (`GameManager` owns the one
+instance), and the level editor's **camera cue** entity (`7` in the keymap
+above) is a thin authored wrapper over the same calls — place one, set its
+target/duration/hold time in the property panel, and it fires `PanTo`
+automatically when the player enters its radius, `Follow` when they leave (or
+once `Hold Seconds` elapses, if set above 0). `Freeze Player` (on by default)
+suspends movement/look for the duration and points FP at the cue's target;
+turn it off for a purely decorative pan that doesn't interrupt play.
+
+A per-map **default camera pose** (`SectorDocument:SetDefaultCameraPose`) is a
+separate, simpler thing: where the 2-D camera *starts* on load instead of
+snapping straight to spawn — the existing follow-lerp then eases onto the
+player for free, for an establishing shot. 2-D only; FP's camera is the
+player's eye by construction, and `spawnAngle` already covers initial facing
+there.
 
 ## Multiplayer
 

@@ -104,6 +104,77 @@ Tilesets["grass_1"] = {
 	},
 }
 
+-- Japanese School Horror — a 32px sheet, split across EIGHT atlases because the
+-- source is 1920x1024 and Roblox refuses anything over 1024 in either axis.
+-- WHY SPLIT RATHER THAN SHRINK: an oversized upload is downscaled by Roblox, with
+-- filtering, at whatever non-integer ratio makes it fit (1920 -> 1024 is 0.533x).
+-- That is worse than blurry — a 32px tile grid resampled to 0.533x is no longer a
+-- tile grid, so PixelRect/UVRect would address fractional tiles and every tile
+-- would sample its neighbours' edges. Cutting on tile boundaries loses nothing:
+-- each tile is addressed independently, so the only cost is that one visual group
+-- of tiles may live in two atlases.
+--
+-- Regenerate (or re-cut at a different scale) with:
+--   python3 tools/atlassplit.py "Horror School CLIP FILE v1.4.png" \
+--       out/schoolhorror --tile 32 --scale 2
+-- then rename the pieces into reading order. See tools/README.md.
+--
+-- tileW/tileH = 64 is the 2x-upscaled SOURCE tile size; cellW/cellH = 16 is the
+-- WORLD size of a painted cell. That pairing is deliberate and is what makes
+-- these read as sharp as Grass_Tiles_1: 64 atlas px across 16 world px is 4
+-- texels per world px, exactly what the grass sheet carries. Raising cellW to 32
+-- would make each tile twice as big in the world and half as sharp; nothing needs
+-- re-uploading to try it, it is one number per entry.
+--
+-- Every entry is paintable RIGHT NOW against the placeholder ids below (hashed
+-- colour swatches stand in for the art) — but each one needs its real id AND a
+-- matching shared/TDFrame/TileSurfaces/<key>.model.json before the artwork or its
+-- transparent margins will render. `python3 tools/settileids.py` does both.
+-- The eight uploaded ids, one per piece, in the sheet's own reading order. Kept
+-- as a plain literal table — one line per id, each greppable by its key — rather
+-- than built from the loop index below: an id is the one field that is edited by
+-- hand (or by tools/settileids.py) after every re-upload, and a value spliced
+-- together at runtime is neither searchable nor patchable.
+local SCHOOL_IDS = {
+	schoolhorror_1 = "rbxassetid://98868667352454",
+	schoolhorror_2 = "rbxassetid://103529363713374",
+	schoolhorror_3 = "rbxassetid://72090938812472",
+	schoolhorror_4 = "rbxassetid://YOUR_SCHOOLHORROR_4_HERE",
+	schoolhorror_5 = "rbxassetid://YOUR_SCHOOLHORROR_5_HERE",
+	schoolhorror_6 = "rbxassetid://89148497656331",
+	schoolhorror_7 = "rbxassetid://YOUR_SCHOOLHORROR_7_HERE",
+	schoolhorror_8 = "rbxassetid://YOUR_SCHOOLHORROR_8_HERE",
+}
+
+-- Which slice of the original sheet each piece came from, so a tile can be found
+-- again in the source art.
+local SCHOOL_REGIONS = {
+	"cols 2-15, rows 0-15",   "cols 16-29, rows 0-15",
+	"cols 30-43, rows 0-15",  "cols 44-57, rows 0-15",
+	"cols 2-15, rows 16-31",  "cols 16-29, rows 16-31",
+	"cols 30-43, rows 16-31", "cols 44-57, rows 16-31",
+}
+
+-- The STRUCTURE is generated because all eight pieces are identical in every
+-- field that matters — eight hand-copied blocks differing only in a name and an
+-- id is eight chances for one to disagree about tileW or cellW, which renders as
+-- that atlas alone being subtly the wrong size.
+for i, region in ipairs(SCHOOL_REGIONS) do
+	local key = "schoolhorror_" .. i
+	Tilesets[key] = {
+		name     = string.format("School Horror %d/8  (%s)", i, region),
+		image    = SCHOOL_IDS[key],
+		imageW   = 896,
+		imageH   = 1024,
+		tileW    = 64,   -- atlas px per tile (32px source, exported 2x)
+		tileH    = 64,
+		cellW    = 16,   -- WORLD px per painted cell — matches Grass_Tiles_1
+		cellH    = 16,
+		autoGrid = true, -- 14x16 = 224 cells per atlas, all paintable as r<row>c<col>
+		tiles    = {},
+	}
+end
+
 -- Starter placeholder set: a 8x8 grid of 16px tiles. Every key here is real
 -- and paintable today (rendering falls back to the checker until `image` is
 -- pointed at finished art), so the editor is usable before any atlas is drawn.

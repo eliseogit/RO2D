@@ -27,6 +27,41 @@ SectorAssetPicker.__index = SectorAssetPicker
 local ROW_HEIGHT = 28
 local ROW_PAD = 2
 
+-- Whether `v` (a config record, or any value nested inside one) still
+-- carries a "YOUR_..." placeholder asset id anywhere. Shared by every
+-- caller that builds an `entries` list for :Open — an unconfigured entry
+-- isn't usable yet and would otherwise list as selectable-but-broken.
+function SectorAssetPicker.HasPlaceholder(v, seen)
+	seen = seen or {}
+	if type(v) == "string" then
+		return v:find("YOUR_") ~= nil
+	end
+	if type(v) == "table" and not seen[v] then
+		seen[v] = true
+		for _, sub in pairs(v) do
+			if SectorAssetPicker.HasPlaceholder(sub, seen) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- Appends entries from a Config-shaped table ({[key]={name=,asset=,...}})
+-- into `entries`, skipping placeholder records; if `requireAsset` is set,
+-- also skips any entry with no top-level `.asset` (a directional/animated/
+-- sheet Sprites entry has no single asset id to hand a texture-shaped
+-- field, so a caller mixing Textures+Sprites into one texture-flavored list
+-- must exclude those — a plain single-config picker has no such
+-- requirement, since e.g. a sprite pick can resolve via `.key` instead).
+function SectorAssetPicker.AddEntries(entries, config, requireAsset)
+	for key, cfg in pairs(config) do
+		if not SectorAssetPicker.HasPlaceholder(cfg) and (not requireAsset or cfg.asset) then
+			entries[#entries + 1] = { key = key, label = cfg.name or key, asset = cfg.asset }
+		end
+	end
+end
+
 function SectorAssetPicker.new(screenGui)
 	local backdrop = Instance.new("TextButton")
 	backdrop.Name                   = "SectorAssetPickerBackdrop"

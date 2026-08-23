@@ -120,8 +120,31 @@ local SCHEMAS = {
 		{ key = "volume", label = "Volume", numeric = true },
 		{ key = "radius", label = "Radius", numeric = true },
 	},
+	-- freezePlayer is excluded for the same reason object's dialogue/
+	-- onInteract are: a boolean has no widget in this text-row panel yet —
+	-- creation-time-only via SectorEditDefaults.CamCue (defaults true), fixed
+	-- up via Export + hand-edit if a specific cue needs it false. zoom is
+	-- nilable (nil = don't touch 2-D zoom) but, like offsetU/offsetV, this
+	-- panel can only ever WRITE a number to it, never clear it back to nil —
+	-- an existing panel-wide limitation, not new here.
+	camcue = {
+		{ key = "x", label = "X", numeric = true },
+		{ key = "y", label = "Y", numeric = true },
+		{ key = "radius", label = "Radius", numeric = true },
+		{ key = "targetX", label = "Target X", numeric = true },
+		{ key = "targetY", label = "Target Y", numeric = true },
+		{ key = "duration", label = "Duration", numeric = true },
+		{ key = "zoom", label = "Zoom", numeric = true },
+		{ key = "holdSeconds", label = "Hold Seconds", numeric = true },
+		{ key = "returnDuration", label = "Return Duration", numeric = true },
+	},
 }
-local MAX_ROWS = 6  -- the widest schemas (decal_floor/decal_wall) have 6 fields
+-- Widest schema (camcue) has 9 fields. Growing this only affects OTHER
+-- schemas' row density (Update() still hides every row past their own field
+-- count) — the frame height below is bumped proportionally to keep absolute
+-- row height roughly what it was at MAX_ROWS=6, so nothing else visually
+-- cramps.
+local MAX_ROWS = 9
 
 local function titleFor(doc, sel)
 	if sel.kind == "vertex" then
@@ -141,6 +164,8 @@ local function titleFor(doc, sel)
 		return string.format("Exit %d", sel.id)
 	elseif sel.kind == "sound" then
 		return string.format("Sound %d · %s", sel.id, tostring(doc:GetSound(sel.id).sound))
+	elseif sel.kind == "camcue" then
+		return string.format("Camera Cue %d", sel.id)
 	else -- decal
 		local surfaceLabel = if doc:GetDecal(sel.id).surface == "wall" then "Wall" else "Floor"
 		return string.format("Decal %s %d", surfaceLabel, sel.id)
@@ -191,6 +216,8 @@ local function getField(doc, sel, key)
 		return doc:GetExit(sel.id)[key]
 	elseif sel.kind == "sound" then
 		return doc:GetSound(sel.id)[key]
+	elseif sel.kind == "camcue" then
+		return doc:GetCamCue(sel.id)[key]
 	else -- decal
 		return doc:GetDecal(sel.id)[key]
 	end
@@ -228,6 +255,8 @@ local function setField(doc, sel, key, value)
 		doc:SetExit(sel.id, { [key] = value })
 	elseif sel.kind == "sound" then
 		doc:SetSound(sel.id, { [key] = value })
+	elseif sel.kind == "camcue" then
+		doc:SetCamCue(sel.id, { [key] = value })
 	else -- decal
 		doc:SetDecal(sel.id, { [key] = value })
 	end
@@ -237,7 +266,7 @@ function SectorEditPanel.new(screenGui, onCommit)
 	local frame = Instance.new("Frame")
 	frame.Name                   = "SectorEditPanel"
 	frame.AnchorPoint            = Vector2.new(1, 0)
-	frame.Size                   = UDim2.fromOffset(260, 190)
+	frame.Size                   = UDim2.fromOffset(260, 270)  -- 190 * (MAX_ROWS+1)/7, keeps row height roughly constant
 	frame.Position               = UDim2.new(1, -20, 0, 20)
 	frame.BackgroundColor3       = Color3.fromRGB(20, 20, 25)
 	frame.BackgroundTransparency = 0.15
@@ -356,40 +385,10 @@ end
 
 -- Opens the asset picker for row i, listing config entries per the row's
 -- `pickerKind` (see SCHEMAS' own header note for exactly which config(s)
--- each kind draws from and which field the pick resolves to). Entries whose
--- config record still carries a "YOUR_..." placeholder value anywhere in it
--- are always skipped — those aren't usable yet and would otherwise list as
--- selectable-but-broken.
-local function hasPlaceholder(v, seen)
-	seen = seen or {}
-	if type(v) == "string" then
-		return v:find("YOUR_") ~= nil
-	end
-	if type(v) == "table" and not seen[v] then
-		seen[v] = true
-		for _, sub in pairs(v) do
-			if hasPlaceholder(sub, seen) then
-				return true
-			end
-		end
-	end
-	return false
-end
-
--- Appends entries from `config` into `entries`, skipping placeholder
--- records; if `requireAsset` is set, also skips any entry with no top-level
--- `.asset` (directional/animated/sheet Sprites entries have no single asset
--- id to hand a texture-shaped field, so decal's "both configs" picker must
--- exclude them — a plain "texture" or "sprite" picker has no such
--- requirement, since sprite picks resolve via `.key`, not `.asset`).
-local function addPickerEntries(entries, config, requireAsset)
-	for key, cfg in pairs(config) do
-		if not hasPlaceholder(cfg) and (not requireAsset or cfg.asset) then
-			entries[#entries + 1] = { key = key, label = cfg.name or key, asset = cfg.asset }
-		end
-	end
-end
-
+-- each kind draws from and which field the pick resolves to). Entry
+-- filtering (placeholder-skip, asset-presence) lives in
+-- SectorAssetPicker.HasPlaceholder/AddEntries — shared with
+-- SectorTilePalette's own Decals section, which needs the identical rules.
 function SectorEditPanel:_openPicker(i)
 	local row = self._rows[i]
 	if not row.pickerKind then
@@ -397,14 +396,14 @@ function SectorEditPanel:_openPicker(i)
 	end
 	local entries = {}
 	if row.pickerKind == "texture" then
-		addPickerEntries(entries, Textures, false)
+		SectorAssetPicker.AddEntries(entries, Textures, false)
 	elseif row.pickerKind == "sprite" then
-		addPickerEntries(entries, Sprites, false)
+		SectorAssetPicker.AddEntries(entries, Sprites, false)
 	elseif row.pickerKind == "sound" then
-		addPickerEntries(entries, Sounds, false)
+		SectorAssetPicker.AddEntries(entries, Sounds, false)
 	else -- "decal": both configs, but only Sprites entries with a real single asset id
-		addPickerEntries(entries, Textures, false)
-		addPickerEntries(entries, Sprites, true)
+		SectorAssetPicker.AddEntries(entries, Textures, false)
+		SectorAssetPicker.AddEntries(entries, Sprites, true)
 	end
 	table.sort(entries, function(a, b) return a.label < b.label end)
 	self._picker:Open(entries, function(entry)

@@ -102,7 +102,7 @@ function SectorPicking3D.Cast(map, ox, oy, oz, dx, dy, dz, maxDist, geo)
 	-- renames the internal `id` to `_docId` specifically so picking can
 	-- re-associate a compiled entry with its document entity) — no new
 	-- correlation mechanism needed here.
-	for _, kind in ipairs({ "objects", "emitters", "interactables", "exits", "sounds" }) do
+	for _, kind in ipairs({ "objects", "emitters", "interactables", "exits", "sounds", "camcues" }) do
 		local list = map.data[kind]
 		if list then
 			for _, e in ipairs(list) do

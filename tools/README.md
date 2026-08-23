@@ -63,6 +63,34 @@ Any editor can do this — the setting is what matters, not the tool:
 Scale by a whole number (2×, 3×, 4×) — a fractional factor puts source pixels
 across block boundaries and reintroduces exactly the softness you are removing.
 
+### If the sheet is already bigger than 1024
+
+Most bought tilesets are. `nnscale.py` will refuse, and so should you: an
+oversized upload is **downscaled by Roblox, with filtering, at whatever
+non-integer ratio makes it fit**. For pixel art that is worse than blurry — a
+1920px sheet of 32px tiles squeezed to 1024 is a 0.533× resample, so the tiles
+are 17.07px and *no longer a grid at all*. `PixelRect` would address fractional
+tiles and every one would sample its neighbours' edges.
+
+Such a sheet has to be **cut**, never shrunk:
+
+```sh
+python3 tools/atlassplit.py sheet.png out/myset --tile 32 --scale 2
+```
+
+It crops to the tile-aligned bounding box of the actual art, works out the
+fewest pieces whose scaled size fits under the cap, cuts on tile boundaries
+(never through a tile), skips pieces containing no art, and prints a
+ready-to-paste `Tilesets.luau` block plus which source tiles each piece holds.
+
+Each piece is a separate tileset: its own upload, its own registry entry, its
+own `TileSurfaces` template. A visual group of tiles may end up split across two
+pieces — only a palette-navigation nuisance, since every tile is addressed
+independently anyway.
+
+The shipped example is `schoolhorror_1..8`: a 1920×1024 sheet of 32px tiles,
+cut into eight 896×1024 pieces at 2×.
+
 ## 2. Upload it
 
 Roblox Creator Dashboard → Creations → Decals → upload the **upscaled** file.
@@ -114,8 +142,21 @@ alpha needs a `SurfaceAppearance`, and its `ColorMap` property is Plugin-securit
 — a runtime script can never write it ("lacking capability Plugin"). So it is
 *cloned* from a checked-in template instead.
 
-Create `shared/TDFrame/TileSurfaces/<tileset key>.model.json`, matching the key
-in `Tilesets.luau` exactly:
+Steps 3 and 4 are both one command once you have the ids:
+
+```sh
+python3 tools/settileids.py schoolhorror_1=88881111 schoolhorror_2=88882222 ...
+```
+
+That rewrites each key's `image` in `Tilesets.luau` **and** writes its
+`TileSurfaces` template pointing at the same id. Doing it by hand is where the
+two stop agreeing — and a template holding another tileset's id is the nastiest
+failure mode here, because everything loads, nothing errors, and the tiles just
+render with the wrong texture.
+
+If you'd rather do it manually: create
+`shared/TDFrame/TileSurfaces/<tileset key>.model.json`, matching the key in
+`Tilesets.luau` exactly:
 
 ```json
 {
@@ -133,9 +174,57 @@ one the console warns and names the missing path, and the margins render opaque.
 ## 5. Paint
 
 Run in Studio, `B` for the editor, `Y` for Surface Paint. The palette is on the
-right — click its header to cycle tilesets. `L` switches layer (floor / ceiling /
-wall), `Shift+L` toggles clip-to-sector, `Shift` erases, `Alt` eyedrops.
+right, with three tabs:
+
+- **Tiles** — the atlas workflow above. Click the header to cycle tilesets.
+  `L` switches layer (floor / ceiling / wall / floor background), `Shift+L`
+  toggles clip-to-sector, `Shift` erases, `Alt` eyedrops.
+- **Textures** — paint a `Config/Textures.luau` entry directly as a whole
+  tile, skipping the atlas grid entirely. See step 6 below for what an entry
+  needs before it shows up here.
+- **Decals** — click an entry to instantly place a decal at the cursor/
+  crosshair with that texture, the same one-shot action `5` already performs
+  — just with an explicit choice instead of inheriting the surface's own.
 
 `X` exports the map; paste the result over the matching `World/*.luau`, keeping
 the `compiled._document = B` tail. **Painting is lost when the playtest ends
 unless you export.**
+
+## 6. Paint a raw texture as a tile (skip the atlas)
+
+For art that doesn't need a grid — a single seamless wall or floor texture,
+say — register it once in `Config/Textures.luau` and it's paintable from the
+palette's Textures tab, no `Tilesets.luau` entry at all:
+
+```lua
+Textures["brown_wooden_wall"] = {
+    name  = "Brown Wooden Wall",
+    asset = "rbxassetid://YOUR_ID_HERE",
+}
+```
+
+Then run, with the texture's REAL pixel dimensions (Creator Dashboard shows
+these, or check the source file before upload) — the same declaration a
+`Tilesets.luau` entry already needs, and for the same reason: nothing here
+can learn an image's size on its own:
+
+```sh
+python3 tools/settileids.py --texture brown_wooden_wall=YOUR_ID_HERE:512x256
+```
+
+One command does three things, mirroring step 3+4 above exactly: writes the
+id into `asset`, writes `imageW`/`imageH` into the same entry, and writes
+`shared/TDFrame/TileSurfaces/@texture_brown_wooden_wall.model.json` — without
+that template the tile paints and renders fine in the 2-D top-down view (it
+decodes the real texture directly, no template involved) but shows a console
+warning and renders opaque in first person, the identical missing-template
+behavior a `Tilesets.luau` entry gets when its own template is absent.
+
+A texture with only `name`/`asset` (no `imageW`/`imageH`) is unaffected and
+keeps working everywhere it already does — sector floor/ceiling/wall texture,
+edge wall override, decal `tex` — it just doesn't appear in the Textures tab
+until it declares its size.
+
+Optional `cellW`/`cellH` on the same entry set the painted footprint in world
+px (default 16, the standard tile size) if you want the texture to paint
+larger than one cell — e.g. a big rug spanning 2×2 tiles.

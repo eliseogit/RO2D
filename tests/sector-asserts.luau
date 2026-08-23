@@ -3577,6 +3577,343 @@ do
 	run()
 end
 
+-- ============================================================
+-- CameraDirector (scripted camera control): pure blend/easing state
+-- machine backing PanTo/Follow, both duration-based smoothstep eases that
+-- land EXACTLY on target (not asymptotic), never touching a Roblox
+-- instance. Frame-wrapped per the register-ceiling convention above.
+-- ============================================================
+do
+	local run = function()
+	local dir = CameraDirector.new()
+
+	-- Idle passthrough: no PanTo yet, Update just returns the live pose.
+	local ix, iy, izoom, _, _, _, iactive = dir:Update(1 / 60, 10, 20, 2, nil)
+	check(ix == 10 and iy == 20 and izoom == 2 and iactive == false,
+		"cameradirector: idle Update passes the live pose through unchanged")
+
+	-- duration = 0 lands exactly on target in ONE Update call.
+	dir:PanTo(100, 200, 0)
+	local x0, y0, _, _, _, _, active0 = dir:Update(1 / 60, 10, 20)
+	check(active0 == true, "cameradirector: PanTo makes the director active")
+	check(x0 == 100 and y0 == 200,
+		"cameradirector: duration=0 PanTo lands exactly on target in one Update call")
+	local _, _, _, _, noLaX, noLaY = dir:Update(1 / 60, 10, 20)
+	check(noLaX == nil and noLaY == nil,
+		"cameradirector: a PanTo with no opts.lookAt never reports a lookAt target")
+
+	-- An eased PanTo reaches partway, then exactly the target, and stays
+	-- active (held there) rather than auto-releasing.
+	local dir2 = CameraDirector.new()
+	dir2:PanTo(100, 0, 1)
+	local xa = dir2:Update(0.5, 0, 0)
+	check(xa > 0 and xa < 100, "cameradirector: a mid-duration PanTo is strictly between start and target")
+	local xb, _, _, _, _, _, activeB = dir2:Update(0.5, 0, 0)
+	check(math.abs(xb - 100) < 1e-6 and activeB == true,
+		"cameradirector: an eased PanTo lands exactly on target once elapsed >= duration, and stays active (held)")
+
+	-- Locks in the smoothstep SHAPE, not just its endpoints — at t=0.25,
+	-- smoothstep(0.25)=0.15625 diverges from a plain linear ease (0.25),
+	-- so this catches an easing curve that only happens to agree with
+	-- smoothstep at t=0/0.5/1 but not elsewhere.
+	local dirEase = CameraDirector.new()
+	dirEase:PanTo(100, 0, 1)
+	local xEase = dirEase:Update(0.25, 0, 0)
+	check(math.abs(xEase - 15.625) < 1e-6,
+		"cameradirector: PanTo follows a smoothstep ease, not a linear one (t=0.25 -> x=15.625)")
+
+	-- Interrupting a mid-blend PanTo with a new PanTo restarts from the
+	-- CURRENT blended pose (~2.8), not the live pose (999) and not the
+	-- original target (100) — this is what makes re-triggering a cue
+	-- mid-pan smooth instead of a teleport.
+	local dir3 = CameraDirector.new()
+	dir3:PanTo(100, 0, 10)
+	local xmid = dir3:Update(1, 0, 0)
+	check(xmid > 0 and xmid < 20, "cameradirector: (setup) first pan is only slightly underway")
+	dir3:PanTo(0, 0, 10)
+	local xres = dir3:Update(0.01, 999, 999)
+	check(xres > 0 and xres < 50,
+		"cameradirector: an interrupting PanTo captures its start from the current blended pose, not the live pose or the original target")
+
+	-- Follow blends onto a MOVING live target and lands exactly on it —
+	-- the live value keeps changing across the two Update calls below,
+	-- simulating the player walking during the release.
+	local dir5 = CameraDirector.new()
+	dir5:PanTo(0, 0, 0)
+	dir5:Update(1 / 60, 500, 500)  -- settle at (0,0), far from the live player
+	dir5:Follow(1)
+	local fx1 = dir5:Update(0.5, 10, 0)   -- live target already moved to (10,0)
+	check(fx1 > 0 and fx1 < 10, "cameradirector: Follow blends partway toward the live target mid-release")
+	local fx2, fy2, _, _, _, _, activeF = dir5:Update(0.5, 20, 0)  -- live target moved again, to (20,0)
+	check(math.abs(fx2 - 20) < 1e-6 and fy2 == 0 and activeF == false,
+		"cameradirector: Follow lands exactly on the live target at t=1, even though it moved during the release")
+
+	-- Follow() while idle is a no-op (nothing to release).
+	local dir6 = CameraDirector.new()
+	dir6:Follow(1)
+	local _, _, _, _, _, _, activeIdle = dir6:Update(1 / 60, 5, 5)
+	check(activeIdle == false, "cameradirector: Follow() while idle is a no-op")
+
+	-- opts.zoom blends the zoom channel exactly like x/y when the caller
+	-- supplies a live zoom (a 2-D call) ...
+	local dir7 = CameraDirector.new()
+	dir7:PanTo(0, 0, 0, { zoom = 5 })
+	local _, _, zoomOut = dir7:Update(1 / 60, 0, 0, 1)
+	check(zoomOut == 5, "cameradirector: opts.zoom blends the zoom channel exactly like x/y")
+	-- ... and stays nil for a call that never had a live zoom to begin with
+	-- (an FP-only call) — a zoom-only cue never invents an FP eye height.
+	local dir7b = CameraDirector.new()
+	dir7b:PanTo(0, 0, 0, { zoom = 5 })
+	local _, _, zoomFp = dir7b:Update(1 / 60, 0, 0, nil, 8)
+	check(zoomFp == nil, "cameradirector: a zoom-only PanTo leaves an FP-only call's (nil) zoom untouched")
+
+	-- lookAt is reported verbatim while active, and hard-stops to nil the
+	-- instant Follow() releases — that's exactly when look control hands
+	-- back to the player, so the override must not keep fighting the mouse.
+	local dir8 = CameraDirector.new()
+	dir8:PanTo(50, 50, 1, { lookAtX = 99, lookAtY = 99 })
+	local _, _, _, _, laX, laY = dir8:Update(1 / 60, 0, 0)
+	check(laX == 99 and laY == 99, "cameradirector: PanTo's lookAt target is reported while the pan is active")
+	dir8:Follow(1)
+	local _, _, _, _, laX2, laY2 = dir8:Update(1 / 60, 0, 0)
+	check(laX2 == nil and laY2 == nil, "cameradirector: lookAt hard-stops to nil the instant Follow() releases")
+
+	-- A PARTIAL lookAt (only one axis given, e.g. a caller forgot lookAtY)
+	-- must not leak a meaningless half-target — _hasLookAt requires BOTH.
+	local dir8b = CameraDirector.new()
+	dir8b:PanTo(0, 0, 0, { lookAtX = 42 })
+	local _, _, _, _, laXp, laYp = dir8b:Update(1 / 60, 0, 0)
+	check(laXp == nil and laYp == nil,
+		"cameradirector: a partial lookAt (only lookAtX given) is treated as no lookAt at all")
+
+	-- Reset clears active state AND the captured last-pose, so a fresh
+	-- PanTo afterward captures from the live value again, not a stale
+	-- pre-Reset target — this is what keeps a map switch from bleeding a
+	-- mid-pan override into the new map's coordinate space.
+	local dir9 = CameraDirector.new()
+	dir9:PanTo(1000, 1000, 5)
+	dir9:Update(1 / 60, 0, 0)
+	dir9:Reset()
+	local _, _, _, _, _, _, activeR = dir9:Update(1 / 60, 7, 7)
+	check(activeR == false, "cameradirector: Reset fully deactivates the director")
+	dir9:PanTo(7, 7, 0)
+	local xr9 = dir9:Update(1 / 60, 999, 999)
+	check(math.abs(xr9 - 7) < 1e-6,
+		"cameradirector: after Reset, a fresh PanTo captures its start from the live pose, not a pre-Reset target")
+	end
+	run()
+end
+
+-- ============================================================
+-- CameraCues (automatic zone triggers for the camcue entity kind): pure
+-- circle-membership + enter/exit edge detection, nearest-center-wins on
+-- overlap, and the holdSeconds release threshold. Frame-wrapped per the
+-- register-ceiling convention above.
+-- ============================================================
+do
+	local run = function()
+	local cues = {
+		{ x = 0,   y = 0, radiusPx = 32, holdSeconds = 0, _docId = 1 },
+		{ x = 200, y = 0, radiusPx = 16, holdSeconds = 2, _docId = 2 },
+		{ x = 10,  y = 0, radiusPx = 8,  holdSeconds = 0, _docId = 3 },  -- overlaps cue 1, smaller/closer
+	}
+
+	local id1, entered1, exited1 = CameraCues.Evaluate(cues, 5, 0, nil)
+	check(id1 == 1 and entered1 ~= nil and entered1._docId == 1 and exited1 == nil,
+		"cameracues: entering a lone cue's radius reports it as entered")
+
+	local id1b, entered1b, exited1b = CameraCues.Evaluate(cues, 5, 0, id1)
+	check(id1b == 1 and entered1b == nil and exited1b == nil,
+		"cameracues: staying inside the same cue reports neither enter nor exit")
+
+	-- Player at x=9 is inside BOTH cue 1 (radius 32 @ 0,0, distance 9) and
+	-- cue 3 (radius 8 @ 10,0, distance 1) — nearest-center wins, like
+	-- SectorPicking3D's tie-break.
+	local idNear, enteredNear = CameraCues.Evaluate(cues, 9, 0, nil)
+	check(idNear == 3 and enteredNear._docId == 3,
+		"cameracues: overlapping radii resolve to the nearest-center cue")
+
+	-- Exactly ON the radius boundary counts as inside (<=, not <).
+	local idEdge, enteredEdge = CameraCues.Evaluate(
+		{ { x = 0, y = 0, radiusPx = 10, holdSeconds = 0, _docId = 9 } }, 10, 0, nil)
+	check(idEdge == 9 and enteredEdge ~= nil,
+		"cameracues: a player exactly on the radius boundary is inside the cue")
+
+	local idOut, enteredOut, exitedOut = CameraCues.Evaluate(cues, 1000, 1000, id1)
+	check(idOut == nil and enteredOut == nil and exitedOut ~= nil and exitedOut._docId == 1,
+		"cameracues: leaving every cue's radius reports the exit and no new entry")
+
+	-- Crossing directly from one cue into a non-overlapping one in a single
+	-- frame reports BOTH the exit and the new entry together.
+	local idCross, enteredCross, exitedCross = CameraCues.Evaluate(cues, 200, 0, 1)
+	check(idCross == 2 and enteredCross._docId == 2 and exitedCross ~= nil and exitedCross._docId == 1,
+		"cameracues: crossing straight from one cue into another fires exit AND enter the same frame")
+
+	local cueNoHold = { holdSeconds = 0 }
+	local cueHold = { holdSeconds = 3 }
+	check(CameraCues.ShouldRelease(cueNoHold, 999) == false,
+		"cameracues: holdSeconds=0 never asks for a release on its own — the exit edge drives it")
+	check(CameraCues.ShouldRelease(cueHold, 2.9) == false and CameraCues.ShouldRelease(cueHold, 3) == true,
+		"cameracues: holdSeconds>0 releases once elapsed reaches the threshold, not before")
+
+	-- REGRESSION (user-reported): holdSeconds=0 relies on the player walking
+	-- out to release — but freezePlayer zeroes their movement every frame, so
+	-- they physically cannot walk out. Without a fallback this deadlocks the
+	-- player forever. A frozen cue must release on its own after duration+1.
+	local cueFrozenNoHold = { holdSeconds = 0, freezePlayer = true, duration = 1 }
+	check(CameraCues.ShouldRelease(cueFrozenNoHold, 1.9) == false
+		and CameraCues.ShouldRelease(cueFrozenNoHold, 2) == true,
+		"cameracues: a FROZEN cue with holdSeconds=0 releases on its own after duration+1, never deadlocking")
+	-- Explicit holdSeconds>0 still wins over the fallback even when frozen —
+	-- the fallback only ever applies to the <=0 case.
+	local cueFrozenExplicitHold = { holdSeconds = 5, freezePlayer = true, duration = 1 }
+	check(CameraCues.ShouldRelease(cueFrozenExplicitHold, 2) == false
+		and CameraCues.ShouldRelease(cueFrozenExplicitHold, 5) == true,
+		"cameracues: an explicit holdSeconds still governs a frozen cue, ignoring the duration+1 fallback")
+	end
+	run()
+end
+
+-- ============================================================
+-- Floor-tile background layer (per-cell, for unclipped cells):
+-- PaintFloorBackground/EraseFloorBackground, PaintSurfaceTile's def.bg
+-- passthrough (both the bulk-load path and preserve-on-repaint), and
+-- SurfaceTiles()'s clone covering the nested bg table too. Frame-wrapped
+-- per the register-ceiling convention above.
+-- ============================================================
+do
+	local run = function()
+	local d = SectorDocument.new("FloorBg")
+	local s1 = d:Sector({
+		floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+		points = { {0,0}, {64,0}, {64,64}, {0,64} },
+	})
+
+	-- No foreground yet: PaintFloorBackground refuses, no mutation.
+	check(d:PaintFloorBackground(s1, 0, 0, { set = "fix", tile = "a" }) == false,
+		"floorbg: painting a background with no foreground tile there is refused")
+	check(d:GetFloorTile(s1, 0, 0) == nil,
+		"floorbg: a refused background paint creates no cell at all")
+
+	-- Paint a foreground, then a background.
+	d:PaintFloorTile(s1, 0, 0, { set = "fix", tile = "a" })
+	check(d:PaintFloorBackground(s1, 0, 0, { set = "fix", tile = "b" }) == true,
+		"floorbg: painting a background over an existing foreground succeeds")
+	local rec = d:GetFloorTile(s1, 0, 0)
+	check(rec.bg ~= nil and rec.bg.set == "fix" and rec.bg.tile == "b",
+		"floorbg: the background is stored on the SAME cell record, under .bg")
+	check(rec.set == "fix" and rec.tile == "a",
+		"floorbg: the foreground is untouched by painting a background")
+
+	-- Orientation normalizes the same way the foreground already does.
+	d:PaintFloorBackground(s1, 0, 0, { set = "fix", tile = "b", rot = 450, flipY = true })
+	local bg2 = d:GetFloorTile(s1, 0, 0).bg
+	check(bg2.rot == 90 and bg2.flipY == true and bg2.flipX == nil,
+		"floorbg: a repainted background normalizes rot/flip exactly like a foreground tile does")
+
+	-- Erasing the background leaves the foreground intact.
+	check(d:EraseFloorBackground(s1, 0, 0) == true,
+		"floorbg: erasing an existing background reports the change")
+	check(d:GetFloorTile(s1, 0, 0).bg == nil,
+		"floorbg: the background is gone after erasing it")
+	check(d:GetFloorTile(s1, 0, 0).set == "fix" and d:GetFloorTile(s1, 0, 0).tile == "a",
+		"floorbg: the foreground survives erasing just the background")
+	check(d:EraseFloorBackground(s1, 0, 0) == false,
+		"floorbg: erasing an already-clear background reports no change")
+
+	-- Repainting the FOREGROUND preserves a pre-existing background — an
+	-- unrelated foreground touch-up shouldn't silently destroy it.
+	d:PaintFloorBackground(s1, 0, 0, { set = "fix", tile = "b" })
+	d:PaintFloorTile(s1, 0, 0, { set = "fix", tile = "a" })  -- foreground repaint, no bg in def
+	check(d:GetFloorTile(s1, 0, 0).bg ~= nil and d:GetFloorTile(s1, 0, 0).bg.tile == "b",
+		"floorbg: repainting the foreground preserves the existing background")
+
+	-- Erasing the WHOLE cell (foreground erase) takes the background with it
+	-- — no orphaned .bg reachable through the normal erase path.
+	check(d:EraseFloorTile(s1, 0, 0) == true, "floorbg: (setup) erase the whole cell")
+	check(d:GetFloorTile(s1, 0, 0) == nil,
+		"floorbg: erasing the foreground removes the background too, nothing orphaned")
+
+	-- A bulk-loaded def.bg (as Compile(extra)'s world-file path supplies) is
+	-- accepted directly AND normalized, even with no pre-existing record.
+	d:PaintFloorTile(s1, 1, 0, {
+		set = "fix", tile = "a",
+		bg = { set = "fix", tile = "b", rot = 0, flipX = false },
+	})
+	local bulkRec = d:GetFloorTile(s1, 1, 0)
+	check(bulkRec.bg ~= nil and bulkRec.bg.set == "fix" and bulkRec.bg.tile == "b",
+		"floorbg: a bulk-loaded def.bg is adopted directly")
+	check(bulkRec.bg.rot == nil and bulkRec.bg.flipX == nil,
+		"floorbg: a bulk-loaded def.bg with explicit default rot/flip normalizes away, same as a foreground tile")
+
+	-- SurfaceTiles()'s clone protects the nested .bg too, not just the outer
+	-- record.
+	d:PaintFloorTile(s1, 2, 0, { set = "fix", tile = "a" })
+	d:PaintFloorBackground(s1, 2, 0, { set = "fix", tile = "b" })
+	local cloned = d:FloorTiles()
+	for _, c in ipairs(cloned) do
+		if c.cx == 2 and c.cy == 0 then
+			c.bg.tile = "MUTATED"
+		end
+	end
+	check(d:GetFloorTile(s1, 2, 0).bg.tile == "b",
+		"floorbg: mutating a cloned cell's .bg does not reach back into stored state")
+	end
+	run()
+end
+
+-- ============================================================
+-- Tileset.FromTexture: synthesizes a REAL single-tile tileset from a
+-- Config/Textures.luau-shaped entry, for painting a raw texture as a whole
+-- tile. Pure — takes the entry table directly rather than a registry key,
+-- so it's testable with a plain fixture, same as every other Tileset
+-- function (this suite never binds to live Config data). Frame-wrapped per
+-- the register-ceiling convention above.
+-- ============================================================
+do
+	local run = function()
+	check(Tileset.FromTexture(nil) == nil, "fromtexture: a nil entry resolves to nil")
+	check(Tileset.FromTexture({ name = "X", asset = "rbxassetid://1" }) == nil,
+		"fromtexture: an entry with no declared imageW/imageH is not paintable yet")
+	check(Tileset.FromTexture({ name = "X", asset = "rbxassetid://1", imageW = 64 }) == nil,
+		"fromtexture: imageW alone (no imageH) is still not enough")
+
+	local ts = Tileset.FromTexture({ name = "Brick", asset = "rbxassetid://42", imageW = 64, imageH = 32 })
+	check(ts ~= nil, "fromtexture: a fully-declared entry synthesizes a real tileset")
+	check(ts.image == "rbxassetid://42" and ts.name == "Brick",
+		"fromtexture: image/name pass through from the entry")
+	check(ts.tileW == 64 and ts.tileH == 32,
+		"fromtexture: tileW/tileH are the texture's REAL dimensions, not a fake 1x1")
+	check(ts.imageW == 64 and ts.imageH == 32, "fromtexture: imageW/imageH match tileW/tileH exactly (one whole tile)")
+	check(ts.cellW == 16 and ts.cellH == 16, "fromtexture: cellW/cellH default to the standard 16px world footprint")
+
+	local px, py, pw, ph = Tileset.PixelRect(ts, Tileset.TEXTURE_TILE_KEY)
+	check(px == 0 and py == 0 and pw == 64 and ph == 32,
+		"fromtexture: PixelRect on the synthesized tile covers the WHOLE real image, not one pixel")
+	local uv = Tileset.UVRect(ts, Tileset.TEXTURE_TILE_KEY)
+	local nonDegenerate = false
+	for i = 1, 4 do
+		for j = i + 1, 4 do
+			if uv[i][1] ~= uv[j][1] or uv[i][2] ~= uv[j][2] then
+				nonDegenerate = true
+			end
+		end
+	end
+	check(nonDegenerate,
+		"fromtexture: UVRect's four corners are NOT all collapsed to one point (the exact way the fake-1x1 approach broke FP)")
+
+	-- Explicit cellW/cellH override the 16px default (a raw texture painted
+	-- at a larger footprint).
+	local big = Tileset.FromTexture({ name = "Rug", asset = "rbxassetid://7", imageW = 128, imageH = 128, cellW = 32, cellH = 32 })
+	check(big.cellW == 32 and big.cellH == 32, "fromtexture: explicit cellW/cellH override the 16px default")
+	check(big.tileW == 128, "fromtexture: tileW still tracks the real image size regardless of cellW")
+
+	check(Tileset.TEXTURE_PREFIX == "@texture_", "fromtexture: the texture-tileset prefix is the documented constant")
+	check(not Tileset.TEXTURE_PREFIX:find(":"), "fromtexture: the prefix must stay filename-safe (no colon) — it doubles as a TileSurfaces .model.json filename")
+	end
+	run()
+end
+
 if failed then
 	error("SECTOR SMOKE TESTS FAILED")
 end
