@@ -46,6 +46,7 @@
 -- the convention DecalQuad established and the user confirmed in Studio.
 local Tilesets = require(script.Parent.Parent.Config.Tilesets)
 local Textures = require(script.Parent.Parent.Config.Textures)
+local Sprites  = require(script.Parent.Parent.Config.Sprites)
 
 local Tileset = {}
 
@@ -71,6 +72,67 @@ local UV_INSET_PX = 0.5
 -- the convention independently.
 Tileset.TEXTURE_PREFIX = "@texture_"
 Tileset.TEXTURE_TILE_KEY = "whole"
+
+-- Same idea as TEXTURE_PREFIX, one namespace over for Config/Sprites.luau —
+-- lets a decal-eligible sprite (single `.asset`, no directions/frames/sheet)
+-- with declared imageW/imageH be painted as a whole tile too, via the SAME
+-- Tileset.FromTexture below (it's already generic over any
+-- {name,asset,imageW,imageH,cellW,cellH}-shaped entry, regardless of which
+-- config table it came from). A separate prefix rather than reusing
+-- TEXTURE_PREFIX because Textures.luau and Sprites.luau keys are independent
+-- namespaces that could otherwise collide on the same string.
+Tileset.SPRITE_PREFIX = "@sprite_"
+
+-- Same idea once more, but self-describing: the hex digits IN THE KEY are
+-- the whole definition, so a color needs no Config table entry to exist at
+-- all — unlike TEXTURE_PREFIX/SPRITE_PREFIX, Get's color branch never looks
+-- anything up in a registry.
+Tileset.COLOR_PREFIX = "@color_"
+
+-- Parses a 6-hex-digit color string (case-insensitive) into three 0..1
+-- floats. Returns nil — not an error — for anything malformed, the same
+-- non-error framing FromTexture already uses for missing dimensions.
+local function parseHex(hex: string): (number?, number?, number?)
+	if type(hex) ~= "string" or #hex ~= 6 or hex:match("%X") then
+		return nil
+	end
+	local n = tonumber(hex, 16)
+	if not n then return nil end
+	return
+		math.floor(n / 65536) % 256 / 255,
+		math.floor(n / 256) % 256 / 255,
+		n % 256 / 255
+end
+
+-- Synthesizes a REAL single-tile tileset from a plain 6-hex-digit color
+-- string — no Config lookup needed, a color is self-describing. Same result
+-- shape as FromTexture (tiles = {whole = ...}, cellW/cellH default to the
+-- standard tile size) so every OTHER function in this module treats it
+-- identically to a real or texture-backed tileset, no per-consumer
+-- special-casing.
+--
+-- imageW/imageH are DUMMY but REAL numbers (DEFAULT_TILE_PX), not nil —
+-- required, not decorative: UVRect below unconditionally divides by
+-- set.imageW/imageH with no nil-guard, and SectorMeshBuilder calls UVRect
+-- for every painted floor/ceiling/wall cell before checking anything else —
+-- nil here would crash the first-person mesh compiler the instant a color
+-- cell exists in a map, even though nothing RENDERS colors in first person
+-- yet (SectorMeshBuilder's own IsPlaceholder skip-guard is what actually
+-- keeps a color cell out of the compiled mesh — see that file).
+function Tileset.FromColor(hex: string, cellW: number?, cellH: number?)
+	local r, g, b = parseHex(hex)
+	if not r then return nil end
+	return {
+		name = "#" .. hex:upper(), image = nil,
+		colorR = r, colorG = g, colorB = b,
+		imageW = Tileset.DEFAULT_TILE_PX, imageH = Tileset.DEFAULT_TILE_PX,
+		tileW = Tileset.DEFAULT_TILE_PX, tileH = Tileset.DEFAULT_TILE_PX,
+		cellW = cellW or Tileset.DEFAULT_TILE_PX,
+		cellH = cellH or Tileset.DEFAULT_TILE_PX,
+		autoGrid = false,
+		tiles = { [Tileset.TEXTURE_TILE_KEY] = { col = 0, row = 0 } },
+	}
+end
 
 -- Synthesizes a REAL single-tile tileset from a Config/Textures.luau-SHAPED
 -- entry ({name, asset, imageW?, imageH?, cellW?, cellH?}) — not a degenerate
@@ -122,6 +184,30 @@ function Tileset.Get(setName: string?)
 		local synthesized = Tileset.FromTexture(Textures[key])
 		if synthesized then
 			textureTilesetCache[setName] = synthesized
+		end
+		return synthesized
+	end
+	if setName:sub(1, #Tileset.SPRITE_PREFIX) == Tileset.SPRITE_PREFIX then
+		local cached = textureTilesetCache[setName]
+		if cached then return cached end
+		local key = setName:sub(#Tileset.SPRITE_PREFIX + 1)
+		local synthesized = Tileset.FromTexture(Sprites[key])
+		if synthesized then
+			textureTilesetCache[setName] = synthesized
+		end
+		return synthesized
+	end
+	if setName:sub(1, #Tileset.COLOR_PREFIX) == Tileset.COLOR_PREFIX then
+		-- Cache key normalized to uppercase hex so "@color_ff0000" and
+		-- "@color_FF0000" (e.g. from a hand-edited world file) resolve to
+		-- the SAME cache entry instead of silently fragmenting into two.
+		local key = setName:sub(#Tileset.COLOR_PREFIX + 1):upper()
+		local cacheKey = Tileset.COLOR_PREFIX .. key
+		local cached = textureTilesetCache[cacheKey]
+		if cached then return cached end
+		local synthesized = Tileset.FromColor(key)
+		if synthesized then
+			textureTilesetCache[cacheKey] = synthesized
 		end
 		return synthesized
 	end

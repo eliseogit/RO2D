@@ -64,6 +64,26 @@
 --                           creates/destroys these alongside the room's
 --                           placed sound entities; sprite positions are
 --                           static, so the emitter never needs to move)
+--   imageW, imageH  (number, OPTIONAL) the sprite's `asset` texture's REAL
+--     PIXEL dimensions — NOT the same thing as width/height above, which are
+--     the billboard's on-screen size in TILE units. Declaring BOTH on an
+--     entry that also has a single real `asset` (no directions/frames/sheet)
+--     makes it paintable as a whole floor/ceiling/wall tile from the level
+--     editor's Decals tab (Core/Tileset.luau's Tileset.FromTexture
+--     synthesizes a real single-tile tileset from them) — the same
+--     declaration Config/Textures.luau entries use for the same reason:
+--     nothing in this pipeline can learn an image's real pixel size on its
+--     own. Leaving them unset changes nothing about this entry's existing
+--     use as a placeable sprite — it just isn't offered as a paintable tile.
+--   cellW, cellH  (number, OPTIONAL) world px per painted cell, default 16
+--     if omitted. Only meaningful alongside imageW/imageH, and unrelated to
+--     width/height (which stay in TILE units for the billboard).
+--
+-- Also needs a shared/TDFrame/TileSurfaces/@sprite_<key>.model.json template
+-- before it renders correctly in first person — same requirement and reason
+-- (SurfaceAppearance.ColorMap is Plugin-security) a Tilesets.luau entry
+-- already has. `tools/settileids.py --sprite` writes an entry's
+-- imageW/imageH/asset and its template together; see tools/README.md.
 
 local Sprites = {}
 
@@ -176,6 +196,18 @@ Sprites["npc_sheet"] = {
 -- mix control). Replaced by the `sound` field below — a proper looping
 -- spatial source — and the interact blip now comes from AudioManager's own
 -- ui_interact cue.
+Sprites["sp"] = {
+	name         = "Test Sprite Decal",
+	width        = 1,
+	height       = 1,
+	animated     = false,
+	collision    = false,
+	interactable = false,
+	asset = "rbxassetid://114794457469422",
+	imageW = 480,
+	imageH = 360,
+}
+
 Sprites["test_object"] = {
 	name         = "Test Object",
 	asset        = "rbxassetid://114794457469422",

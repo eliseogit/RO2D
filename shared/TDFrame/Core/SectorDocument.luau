@@ -860,16 +860,29 @@ local function wallTileKey(sectorId: number, holeIndex: number?, edgePos: number
 		.. ":" .. cu .. ":" .. cv
 end
 
+-- `def.bg` (see PaintWallBackground below): a bulk-load from a re-exported
+-- world file carries a background directly in `def`, same reasoning
+-- PaintSurfaceTile's own def.bg handling documents — it must go through
+-- applyOrientation too, and an interactive repaint of just the foreground
+-- (the editor brush never sets def.bg) PRESERVES whatever background was
+-- already on this cell instead of silently destroying it.
 function SectorDocument:PaintWallTile(sectorId: number, holeIndex: number?, edgePos: number,
 	part: string, cu: number, cv: number, def)
 	assert(WALL_PARTS[part], "SectorDocument: unknown wall part " .. tostring(part))
 	cu, cv = math.floor(cu), math.floor(cv)
+	local key = wallTileKey(sectorId, holeIndex, edgePos, part, cu, cv)
+	local old = self._surfaceTiles.wall[key]
 	local rec = applyOrientation({
 		sectorId = sectorId, holeIndex = holeIndex, edgePos = edgePos,
 		part = part, cu = cu, cv = cv,
 		set = def.set, tile = def.tile,
 	}, def)
-	self._surfaceTiles.wall[wallTileKey(sectorId, holeIndex, edgePos, part, cu, cv)] = rec
+	if def.bg then
+		rec.bg = applyOrientation({ set = def.bg.set, tile = def.bg.tile }, def.bg)
+	elseif old and old.bg then
+		rec.bg = old.bg
+	end
+	self._surfaceTiles.wall[key] = rec
 	return rec
 end
 
@@ -887,13 +900,61 @@ function SectorDocument:GetWallTile(sectorId: number, holeIndex: number?, edgePo
 		math.floor(cu), math.floor(cv))]
 end
 
+-- Sets (or replaces) the texture behind an existing WALL cell's own tile —
+-- what shows through wherever that tile's own art has a transparent margin,
+-- in FIRST PERSON (the only view a wall ever renders in — see the header
+-- above WALL_PARTS). Unlike PaintFloorBackground, a wall tile is NOT already
+-- backed by nothing: addWallQuad always renders the wall's own assigned
+-- sidedef texture underneath every painted cell, so this exists to let that
+-- backing be something OTHER than the wall's own texture, chosen
+-- explicitly — not to fix a black/void gap the way floor background does,
+-- there isn't one for walls.
+--
+-- Requires the cell to already carry a foreground tile, same "nothing to
+-- layer behind" refusal PaintFloorBackground uses — returns false (no
+-- mutation) rather than warning, matching the silent-refusal convention
+-- _paintCell already follows elsewhere.
+-- def: { set, tile, rot?, flipX?, flipY? } — same shape as a foreground
+-- tile's own def.
+function SectorDocument:PaintWallBackground(sectorId: number, holeIndex: number?, edgePos: number,
+	part: string, cu: number, cv: number, def): boolean
+	local rec = self._surfaceTiles.wall[wallTileKey(sectorId, holeIndex, edgePos, part,
+		math.floor(cu), math.floor(cv))]
+	if not rec then
+		return false
+	end
+	rec.bg = applyOrientation({ set = def.set, tile = def.tile }, def)
+	return true
+end
+
+-- Clears ONLY the background — the foreground tile is untouched. No-op
+-- (returns false) when there's nothing to clear, mirroring
+-- EraseFloorBackground's own sweep-friendly contract.
+function SectorDocument:EraseWallBackground(sectorId: number, holeIndex: number?, edgePos: number,
+	part: string, cu: number, cv: number): boolean
+	local rec = self._surfaceTiles.wall[wallTileKey(sectorId, holeIndex, edgePos, part,
+		math.floor(cu), math.floor(cv))]
+	if not rec or not rec.bg then
+		return false
+	end
+	rec.bg = nil
+	return true
+end
+
 -- Sorted by (sectorId, holeIndex, edgePos, part, cv, cu) — deterministic for
 -- the same reason the flat layers are, with cv before cu so one wall's cells
--- read bottom-up row by row rather than in scattered columns.
+-- read bottom-up row by row rather than in scattered columns. Returns fresh
+-- clones, bg cloned too (not just the outer record) — same isolation
+-- SurfaceTiles gives the flat layers, so a caller mutating a returned cell's
+-- bg can't reach back into stored state.
 function SectorDocument:WallTiles()
 	local list = {}
 	for _, rec in pairs(self._surfaceTiles.wall) do
-		list[#list + 1] = table.clone(rec)
+		local clone = table.clone(rec)
+		if clone.bg then
+			clone.bg = table.clone(clone.bg)
+		end
+		list[#list + 1] = clone
 	end
 	table.sort(list, function(a, b)
 		if a.sectorId ~= b.sectorId then return a.sectorId < b.sectorId end

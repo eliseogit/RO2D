@@ -2,9 +2,10 @@ local SectorDocument = require(script.Parent.Parent.Core.SectorDocument)
 local B = SectorDocument.new("SchoolMap")
 
 B:Sector({
+	ceilTex = "rbxassetid://114444719381176",
 	ceilZ = 48,
+	floorTex = "rbxassetid://74757030779562",
 	floorZ = 0,
-    floorTex = "rbxassetid://74757030779562",
 	points = {
 		{-48, 0},
 		{256, 0},
@@ -260,6 +261,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 5,
 				cy = -3,
 				sectorId = 1,
@@ -268,6 +273,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 6,
 				cy = -3,
 				sectorId = 1,
@@ -276,6 +285,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 7,
 				cy = -3,
 				sectorId = 1,
@@ -428,6 +441,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 5,
 				cy = -2,
 				sectorId = 1,
@@ -436,6 +453,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 6,
 				cy = -2,
 				sectorId = 1,
@@ -444,6 +465,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 7,
 				cy = -2,
 				sectorId = 1,
@@ -596,6 +621,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 5,
 				cy = -1,
 				sectorId = 1,
@@ -604,6 +633,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 6,
 				cy = -1,
 				sectorId = 1,
@@ -612,6 +645,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 7,
 				cy = -1,
 				sectorId = 1,
@@ -940,6 +977,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = -3,
 				cy = 15,
 				sectorId = 1,
@@ -948,6 +989,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = -2,
 				cy = 15,
 				sectorId = 1,
@@ -956,6 +1001,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = -1,
 				cy = 15,
 				sectorId = 1,
@@ -964,6 +1013,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 0,
 				cy = 15,
 				sectorId = 1,
@@ -972,6 +1025,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 1,
 				cy = 15,
 				sectorId = 1,
@@ -980,6 +1037,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 2,
 				cy = 15,
 				sectorId = 1,
@@ -988,6 +1049,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 3,
 				cy = 15,
 				sectorId = 1,
@@ -996,6 +1061,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 4,
 				cy = 15,
 				sectorId = 1,
@@ -1004,6 +1073,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 5,
 				cy = 15,
 				sectorId = 1,
@@ -1012,6 +1085,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 6,
 				cy = 15,
 				sectorId = 1,
@@ -1020,6 +1097,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 7,
 				cy = 15,
 				sectorId = 1,
@@ -1028,6 +1109,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 8,
 				cy = 15,
 				sectorId = 1,
@@ -1036,6 +1121,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 9,
 				cy = 15,
 				sectorId = 1,
@@ -1044,6 +1133,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 10,
 				cy = 15,
 				sectorId = 1,
@@ -1052,6 +1145,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 11,
 				cy = 15,
 				sectorId = 1,
@@ -1060,6 +1157,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 12,
 				cy = 15,
 				sectorId = 1,
@@ -1068,6 +1169,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 13,
 				cy = 15,
 				sectorId = 1,
@@ -1076,6 +1181,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 14,
 				cy = 15,
 				sectorId = 1,
@@ -1084,6 +1193,10 @@ local compiled = B:Compile({
 				unclipped = true,
 			},
 			{
+				bg = {
+					set = "@texture_jspmfloortex",
+					tile = "whole",
+				},
 				cx = 15,
 				cy = 15,
 				sectorId = 1,

@@ -178,6 +178,20 @@ local DECAL_EPS = 0.05  -- studs, along the surface normal
 -- the layering the design calls for (base texture -> tiles -> decals).
 local TILE_EPS = 0.02  -- studs
 
+-- A wall tile's explicit background (SectorDocument:PaintWallBackground) sits
+-- BETWEEN the base wall and the painted foreground tile — base wall (0) ->
+-- background (WALLBG_EPS) -> foreground (TILE_EPS) -> decal (DECAL_EPS) —
+-- so it shows through wherever the foreground's own alpha is 0, the same
+-- "each layer reveals the one behind it" stack the flat floor-background
+-- composite already establishes in 2-D (SectorTopDown.luau), just built from
+-- stacked quads instead of a pixel blit since a MeshPart's SurfaceAppearance
+-- can't be composited at runtime. 0.01 studs clears vertId's own 0.01-stud
+-- vertex-dedup rounding on both sides (0 and TILE_EPS=0.02) without landing
+-- exactly on either — needed, not decorative: two vertices closer than that
+-- would dedupe onto ONE, reintroducing the z-fighting this epsilon scheme
+-- exists to prevent.
+local WALLBG_EPS = 0.01  -- studs
+
 -- Atlas coordinate for a (fu, fv) fraction of one cell, as the BILINEAR blend
 -- of the tile's four UV corners.
 --
@@ -252,17 +266,21 @@ end
 -- flipWinding plays for face orientation, and for the same reason (the
 -- underlying question is Roblox-empirical, so it is made consistent first and
 -- calibrated once).
+-- `eps` (studs, along the wall's normal) is the caller's choice of which
+-- depth layer this quad occupies — TILE_EPS for the painted foreground,
+-- WALLBG_EPS for an explicit background sitting behind it. Parameterized
+-- rather than hardcoded so the same function builds both.
 local function addWallTileQuad(g, x1, y1, ux, uy, u0, u1, z0, z1,
-	cellU0, cellW, cellZ1, cellH, nx, nz, uv, flipU)
+	cellU0, cellW, cellZ1, cellH, nx, nz, uv, flipU, eps)
 	local invW, invH = 1 / cellW, 1 / cellH
 	local function corner(u, z)
 		local fu = (u - cellU0) * invW
 		if flipU then fu = 1 - fu end
 		local wu, wv = uvBlend(uv, fu, (cellZ1 - z) * invH)
 		return vertId(g,
-			(x1 + ux * u) * SCALE + nx * TILE_EPS,
+			(x1 + ux * u) * SCALE + nx * eps,
 			Y_OFFSET + z * SCALE,
-			(y1 + uy * u) * SCALE + nz * TILE_EPS), wu, wv
+			(y1 + uy * u) * SCALE + nz * eps), wu, wv
 	end
 	local iA, uA, vA = corner(u0, z1)  -- top-left
 	local iB, uB, vB = corner(u1, z1)  -- top-right
@@ -376,6 +394,27 @@ function SectorMeshBuilder.BuildPlan(map, cfg)
 	for _, layer in ipairs({ "floor", "ceiling" }) do
 		for _, cell in ipairs(tiles and tiles[layer] or {}) do
 			local set = Tileset.Get(cell.set)
+			-- A Tileset.FromColor cell (set.colorR present) is skipped
+			-- outright rather than compiled — first-person rendering for
+			-- flat colors isn't implemented yet (see Config/Colors.luau's
+			-- header), and without this guard it would fold into the shared
+			-- untextured-gray group (groupFor keys on `tex or ""`, and a
+			-- color tileset's set.image is always nil) purely to render
+			-- inert gray, indistinguishable from any other untextured
+			-- surface at that light level — a real EditableMesh-budget cost
+			-- for zero visual benefit specifically because this feature is
+			-- deliberately not FP-implemented yet.
+			--
+			-- Deliberately NARROWER than Tileset.IsPlaceholder(set): a
+			-- genuinely unfinished (real-tileset, no art yet) cell is NOT
+			-- skipped here — it keeps the existing gray-checker fallback
+			-- Tileset.luau's own IsPlaceholder doc comment promises
+			-- ("Painting against a placeholder is legal by design... it is
+			-- the RENDERER's job to substitute a checker"), which the
+			-- established "block out the level, add art later" workflow
+			-- relies on. Colors are the only case with NO renderer-substitute
+			-- promise to keep, since the feature doesn't exist in FP yet.
+			if set and set.colorR then continue end
 			local sec = cell.sectorIndex and map.sectors[cell.sectorIndex]
 			-- A cell whose tileset was removed from the config, or whose sector
 			-- no longer exists, is skipped rather than crashing the build — the
@@ -424,6 +463,10 @@ function SectorMeshBuilder.BuildPlan(map, cfg)
 		end
 		for _, cell in ipairs(tiles.wall) do
 			local set = Tileset.Get(cell.set)
+			-- Same color-only skip-guard as the floor/ceiling loop above —
+			-- see its comment for why this is narrower than
+			-- Tileset.IsPlaceholder(set) on purpose.
+			if set and set.colorR then continue end
 			local w = byEdge[wallQuadKey(cell.x1, cell.y1, cell.x2, cell.y2, cell.part)]
 			if set and w then
 				local uv = Tileset.UVRect(set, cell.tile, cell.rot, cell.flipX, cell.flipY)
@@ -464,7 +507,31 @@ function SectorMeshBuilder.BuildPlan(map, cfg)
 						local flipU = (ux * nz - uy * nx) * WALL_U_SIGN < 0
 						addWallTileQuad(tileGroup(cell.set, set.image, light),
 							cell.x1, cell.y1, ux, uy,
-							u0, u1, z0, z1, cellU0, cw, cellZ1, ch, nx, nz, uv, flipU)
+							u0, u1, z0, z1, cellU0, cw, cellZ1, ch, nx, nz, uv, flipU, TILE_EPS)
+
+						-- Explicit background (SectorDocument:PaintWallBackground):
+						-- reuses the FOREGROUND's already-clipped cell geometry
+						-- (u0,u1,z0,z1,cellU0,cw,cellZ1,ch) rather than the bg
+						-- tileset's own CellSize/a fresh cu,cv — the same
+						-- established precedent SectorTopDown.luau's floor
+						-- background composite follows (a background rides the
+						-- foreground's cell footprint regardless of what cell
+						-- size its OWN tileset was designed for). Getting this
+						-- wrong would silently misplace/mis-scale the background
+						-- the first time someone picks a bg atlas with a
+						-- different declared cell size than the foreground's.
+						if cell.bg then
+							local bgSet = Tileset.Get(cell.bg.set)
+							if bgSet then
+								local bgUv = Tileset.UVRect(bgSet, cell.bg.tile,
+									cell.bg.rot, cell.bg.flipX, cell.bg.flipY)
+								if bgUv then
+									addWallTileQuad(tileGroup(cell.bg.set, bgSet.image, light),
+										cell.x1, cell.y1, ux, uy,
+										u0, u1, z0, z1, cellU0, cw, cellZ1, ch, nx, nz, bgUv, flipU, WALLBG_EPS)
+								end
+							end
+						end
 					end
 				end
 			end

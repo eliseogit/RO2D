@@ -71,6 +71,9 @@ doc:PaintFloorBackground(sid, 4, 1, { set = "interior", tile = "wood_v", rot = 1
 doc:PaintCeilingTile(sid, 2, 0, { set = "interior", tile = "stone_rough", flipY = true })
 doc:PaintCeilingTile(sid, 0, 0, { set = "interior", tile = "floor_tiled", rot = 0 })
 doc:PaintWallTile(sid, nil, 2, "mid", 1, 0, { set = "interior", tile = "wood_h", rot = 180 })
+-- Background layer on that same wall cell — the explicit-alternate-texture
+-- case it exists for.
+doc:PaintWallBackground(sid, nil, 2, "mid", 1, 0, { set = "interior", tile = "wood_v", rot = 90 })
 doc:PaintWallTile(sid, 1, 1, "lower", 0, 2, { set = "interior", tile = "wood_h" })
 print(doc:Serialize())
 LUAU
@@ -170,6 +173,11 @@ check(walls and walls[1].holeIndex == nil and walls[1].edgePos == 2 and walls[1]
 	and walls[1].cu == 1 and walls[1].cv == 0,
 	"roundtrip: an outer-loop wall cell's full address survives, holeIndex still absent")
 check(walls and walls[1].rot == 180, "roundtrip: wall tile rotation survives Serialize()")
+check(walls and walls[1].bg ~= nil and walls[1].bg.set == "interior"
+	and walls[1].bg.tile == "wood_v" and walls[1].bg.rot == 90,
+	"roundtrip: a wall cell's background layer survives a real reload")
+check(walls and walls[2].bg == nil,
+	"roundtrip: a wall cell with no background carries no bg field at all")
 check(walls and walls[2].holeIndex == 1 and walls[2].part == "lower" and walls[2].cv == 2,
 	"roundtrip: a hole-loop wall cell keeps its holeIndex and part, and sorts after the outer loop's")
 

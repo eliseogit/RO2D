@@ -385,10 +385,14 @@ end
 
 -- Opens the asset picker for row i, listing config entries per the row's
 -- `pickerKind` (see SCHEMAS' own header note for exactly which config(s)
--- each kind draws from and which field the pick resolves to). Entry
--- filtering (placeholder-skip, asset-presence) lives in
--- SectorAssetPicker.HasPlaceholder/AddEntries — shared with
--- SectorTilePalette's own Decals section, which needs the identical rules.
+-- each kind draws from and which field the pick resolves to). This is for a
+-- placed DECAL ENTITY's own `tex` field (both Textures and Sprites are fair
+-- game — an entity isn't limited to whatever's paintable-as-a-tile), not the
+-- same list as SectorTilePalette's Decals tab, which narrows to
+-- imageW/imageH-declared Sprites entries only. Entry filtering
+-- (placeholder-skip, asset-presence) lives in
+-- SectorAssetPicker.HasPlaceholder/AddEntries, shared by both callers, but
+-- the two no longer draw from identical rule sets.
 function SectorEditPanel:_openPicker(i)
 	local row = self._rows[i]
 	if not row.pickerKind then

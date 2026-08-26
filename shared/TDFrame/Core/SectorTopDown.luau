@@ -23,6 +23,7 @@ local AssetService = game:GetService("AssetService")
 local SectorGeometry   = require(script.Parent.SectorGeometry)
 local Tileset          = require(script.Parent.Tileset)
 local PlayerAnimations = require(script.Parent.Parent.Player.PlayerAnimations)
+local RenderSettings   = require(script.Parent.Parent.Config.RenderSettings)
 
 local SectorTopDown = {}
 SectorTopDown.__index = SectorTopDown
@@ -36,6 +37,9 @@ local PLAYER_PX  = 32    -- player sprite display size (old 2-tile footprint)
 local PLAYER_Z   = 10    -- old ZIndex convention: player above Y-sorted sprites' base
 local SPRITE_Z   = 5     -- sprite base ZIndex; + world row for Y-sorting
 local DECAL_Z    = 2     -- above the world raster (1), below sprites/player (5+)
+local TOPDOWN_RESAMPLE = if RenderSettings.topDownPixelated
+	then Enum.ResamplerMode.Pixelated
+	else Enum.ResamplerMode.Default
 -- Floor-height shade ramp: lowest floor 0.75, highest 1.0 — subtle enough to
 -- keep the flat-2D look, strong enough that steps read. (New vs the old game,
 -- which had no heights to show.)
@@ -374,15 +378,35 @@ local function buildRaster(self, map, gen)
 	local function tileSource(grp, rec, shade)
 		local set = grp.set
 		if Tileset.IsPlaceholder(set) then
-			-- No artwork yet: a flat shaded swatch, hashed from the tile key so
-			-- it matches what the palette and the editor overlay show for the
-			-- same tile. A 1x1 source samples correctly through the same math
-			-- as a real atlas rect.
-			local key = rec.tile .. ":" .. math.floor(shade * 255)
+			-- No artwork yet: a flat shaded swatch. An explicit color (from
+			-- Tileset.FromColor) wins; otherwise hashed from the tile key so it
+			-- matches what the palette and the editor overlay show for the same
+			-- tile. A 1x1 source samples correctly through the same math as a
+			-- real atlas rect.
+			--
+			-- Cached by rec.set AND rec.tile: rec.set alone isn't enough (a real
+			-- placeholder tileset's tiles still vary by rec.tile), and rec.tile
+			-- alone isn't enough either — every color tileset's only tile key is
+			-- Tileset.TEXTURE_TILE_KEY ("whole"), the SAME string for every
+			-- color, so a cache keyed on rec.tile alone would let a second color
+			-- painted at the same shade silently reuse the FIRST color's cached
+			-- swatch (confirmed: this was a real bug in an earlier draft of this
+			-- fix, caught by design review before shipping).
+			local key = rec.set .. ":" .. rec.tile .. ":" .. math.floor(shade * 255)
 			local hit = placeholderCache[key]
 			if not hit then
-				local hh, ss, vv = Tileset.PlaceholderHSV(rec.tile)
-				hit = solidTexture(Color3.fromHSV(hh, ss, math.clamp(vv * shade, 0, 1)))
+				local r, g, b
+				if set.colorR then
+					r, g, b = set.colorR, set.colorG, set.colorB
+				else
+					local hh, ss, vv = Tileset.PlaceholderHSV(rec.tile)
+					local c = Color3.fromHSV(hh, ss, vv)
+					r, g, b = c.R, c.G, c.B
+				end
+				hit = solidTexture(Color3.new(
+					math.clamp(r * shade, 0, 1),
+					math.clamp(g * shade, 0, 1),
+					math.clamp(b * shade, 0, 1)))
 				hit.rx, hit.ry, hit.tw, hit.th = 0, 0, 1, 1
 				placeholderCache[key] = hit
 			end
@@ -612,7 +636,7 @@ local function buildRaster(self, map, gen)
 			label.BackgroundTransparency = 1
 			label.BorderSizePixel        = 0
 			label.ScaleType              = Enum.ScaleType.Stretch
-			label.ResampleMode           = Enum.ResamplerMode.Pixelated
+			label.ResampleMode           = TOPDOWN_RESAMPLE
 			label.Size                   = UDim2.fromScale(w / mapW, h / mapH)
 			label.Position               = UDim2.fromScale((x0 - minX) / mapW, (y0 - minY) / mapH)
 			label.ZIndex                 = 1
@@ -674,7 +698,7 @@ function SectorTopDown:LoadMap(map)
 				label.Rotation               = d.rotation or 0
 				label.BackgroundTransparency = 1
 				label.BorderSizePixel        = 0
-				label.ResampleMode           = Enum.ResamplerMode.Pixelated
+				label.ResampleMode           = TOPDOWN_RESAMPLE
 				label.Image                  = d.tex or ""
 				label.ZIndex                 = DECAL_Z
 				label.Parent                 = self._container
@@ -693,7 +717,7 @@ function SectorTopDown:LoadMap(map)
 	player.Image                  = PlayerAnimations.SHEET
 	player.ImageRectSize          = Vector2.new(PlayerAnimations.FRAME_W, PlayerAnimations.FRAME_H)
 	player.ImageRectOffset        = PlayerAnimations.ANIMATIONS.idle_down[1]
-	player.ResampleMode           = Enum.ResamplerMode.Pixelated
+	player.ResampleMode           = TOPDOWN_RESAMPLE
 	player.ZIndex                 = PLAYER_Z
 	player.Parent                 = self._container
 	self._player = player
@@ -876,7 +900,7 @@ function SectorTopDown:Update(dt, px, py, facing, moving, spriteStates)
 			label.Size                   = UDim2.fromScale(def.width * TILE_PX / mapW, def.height * TILE_PX / mapH)
 			label.BackgroundTransparency = 1
 			label.BorderSizePixel        = 0
-			label.ResampleMode           = Enum.ResamplerMode.Pixelated
+			label.ResampleMode           = TOPDOWN_RESAMPLE
 			label.Parent                 = self._container
 			self._spriteSlots[state.id] = label
 		end

@@ -52,9 +52,21 @@ Textures["Wooden Floor"] = {
 	asset = "rbxassetid://120460518749172",
 }
 
+Textures["White Ceiling"] = {
+	name = "White Ceiling",
+	asset = "rbxassetid://114444719381176",
+}
+
 Textures["SchoolMap Wooden Floor"] = {
 	name  = "SchoolMap Wooden Floor",
 	asset = "rbxassetid://74757030779562",
+}
+
+Textures["jspmfloortex"] = {
+	name = "SchoolMap Wooden Floor",
+	asset = "rbxassetid://74757030779562",
+	imageW = 256,
+	imageH = 256,
 }
 
 return Textures

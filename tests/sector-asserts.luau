@@ -3863,6 +3863,99 @@ do
 end
 
 -- ============================================================
+-- Wall-tile background layer: PaintWallBackground/EraseWallBackground,
+-- PaintWallTile's def.bg passthrough (both the bulk-load path and
+-- preserve-on-repaint — PaintWallTile did not even fetch the OLD record
+-- before this feature, unlike PaintSurfaceTile, so this also covers that
+-- restructure), and WallTiles()'s clone covering the nested bg table too.
+-- Mirrors the floorbg suite above exactly, wall-addressed. Frame-wrapped
+-- per the register-ceiling convention above.
+-- ============================================================
+do
+	local run = function()
+	local d = SectorDocument.new("WallBg")
+	local s1 = d:Sector({
+		floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+		points = { {0,0}, {64,0}, {64,64}, {0,64} },
+	})
+
+	-- No foreground yet: PaintWallBackground refuses, no mutation.
+	check(d:PaintWallBackground(s1, nil, 1, "mid", 0, 0, { set = "fix", tile = "a" }) == false,
+		"wallbg: painting a background with no foreground tile there is refused")
+	check(d:GetWallTile(s1, nil, 1, "mid", 0, 0) == nil,
+		"wallbg: a refused background paint creates no cell at all")
+
+	-- Paint a foreground, then a background.
+	d:PaintWallTile(s1, nil, 1, "mid", 0, 0, { set = "fix", tile = "a" })
+	check(d:PaintWallBackground(s1, nil, 1, "mid", 0, 0, { set = "fix", tile = "b" }) == true,
+		"wallbg: painting a background over an existing foreground succeeds")
+	local rec = d:GetWallTile(s1, nil, 1, "mid", 0, 0)
+	check(rec.bg ~= nil and rec.bg.set == "fix" and rec.bg.tile == "b",
+		"wallbg: the background is stored on the SAME cell record, under .bg")
+	check(rec.set == "fix" and rec.tile == "a",
+		"wallbg: the foreground is untouched by painting a background")
+
+	-- Orientation normalizes the same way the foreground already does.
+	d:PaintWallBackground(s1, nil, 1, "mid", 0, 0, { set = "fix", tile = "b", rot = 450, flipY = true })
+	local bg2 = d:GetWallTile(s1, nil, 1, "mid", 0, 0).bg
+	check(bg2.rot == 90 and bg2.flipY == true and bg2.flipX == nil,
+		"wallbg: a repainted background normalizes rot/flip exactly like a foreground tile does")
+
+	-- Erasing the background leaves the foreground intact.
+	check(d:EraseWallBackground(s1, nil, 1, "mid", 0, 0) == true,
+		"wallbg: erasing an existing background reports the change")
+	check(d:GetWallTile(s1, nil, 1, "mid", 0, 0).bg == nil,
+		"wallbg: the background is gone after erasing it")
+	check(d:GetWallTile(s1, nil, 1, "mid", 0, 0).set == "fix" and d:GetWallTile(s1, nil, 1, "mid", 0, 0).tile == "a",
+		"wallbg: the foreground survives erasing just the background")
+	check(d:EraseWallBackground(s1, nil, 1, "mid", 0, 0) == false,
+		"wallbg: erasing an already-clear background reports no change")
+
+	-- Repainting the FOREGROUND preserves a pre-existing background — the
+	-- exact restructure PaintWallTile needed (fetch the old record before
+	-- overwriting), not just an added branch.
+	d:PaintWallBackground(s1, nil, 1, "mid", 0, 0, { set = "fix", tile = "b" })
+	d:PaintWallTile(s1, nil, 1, "mid", 0, 0, { set = "fix", tile = "a" })  -- foreground repaint, no bg in def
+	check(d:GetWallTile(s1, nil, 1, "mid", 0, 0).bg ~= nil and d:GetWallTile(s1, nil, 1, "mid", 0, 0).bg.tile == "b",
+		"wallbg: repainting the foreground preserves the existing background")
+
+	-- Erasing the WHOLE cell (foreground erase) takes the background with it
+	-- — no orphaned .bg reachable through the normal erase path.
+	check(d:EraseWallTile(s1, nil, 1, "mid", 0, 0) == true, "wallbg: (setup) erase the whole cell")
+	check(d:GetWallTile(s1, nil, 1, "mid", 0, 0) == nil,
+		"wallbg: erasing the foreground removes the background too, nothing orphaned")
+
+	-- A bulk-loaded def.bg (as Compile(extra)'s world-file path supplies) is
+	-- accepted directly AND normalized, even with no pre-existing record —
+	-- this is the fix that keeps a re-exported world file's wall background
+	-- from being silently dropped on the next load.
+	d:PaintWallTile(s1, nil, 1, "mid", 1, 0, {
+		set = "fix", tile = "a",
+		bg = { set = "fix", tile = "b", rot = 0, flipX = false },
+	})
+	local bulkRec = d:GetWallTile(s1, nil, 1, "mid", 1, 0)
+	check(bulkRec.bg ~= nil and bulkRec.bg.set == "fix" and bulkRec.bg.tile == "b",
+		"wallbg: a bulk-loaded def.bg is adopted directly")
+	check(bulkRec.bg.rot == nil and bulkRec.bg.flipX == nil,
+		"wallbg: a bulk-loaded def.bg with explicit default rot/flip normalizes away, same as a foreground tile")
+
+	-- WallTiles()'s clone protects the nested .bg too, not just the outer
+	-- record.
+	d:PaintWallTile(s1, nil, 1, "mid", 2, 0, { set = "fix", tile = "a" })
+	d:PaintWallBackground(s1, nil, 1, "mid", 2, 0, { set = "fix", tile = "b" })
+	local cloned = d:WallTiles()
+	for _, c in ipairs(cloned) do
+		if c.cu == 2 and c.cv == 0 and c.edgePos == 1 then
+			c.bg.tile = "MUTATED"
+		end
+	end
+	check(d:GetWallTile(s1, nil, 1, "mid", 2, 0).bg.tile == "b",
+		"wallbg: mutating a cloned cell's .bg does not reach back into stored state")
+	end
+	run()
+end
+
+-- ============================================================
 -- Tileset.FromTexture: synthesizes a REAL single-tile tileset from a
 -- Config/Textures.luau-shaped entry, for painting a raw texture as a whole
 -- tile. Pure — takes the entry table directly rather than a registry key,
@@ -3910,6 +4003,80 @@ do
 
 	check(Tileset.TEXTURE_PREFIX == "@texture_", "fromtexture: the texture-tileset prefix is the documented constant")
 	check(not Tileset.TEXTURE_PREFIX:find(":"), "fromtexture: the prefix must stay filename-safe (no colon) — it doubles as a TileSurfaces .model.json filename")
+
+	-- SPRITE_PREFIX: the same "@texture_"-style namespace, one config table
+	-- over, so a decal-eligible Config/Sprites.luau entry can be painted as a
+	-- whole tile too (SectorTilePalette's Decals tab). Same constant shape,
+	-- same filename-safety requirement.
+	check(Tileset.SPRITE_PREFIX == "@sprite_", "fromsprite: the sprite-tileset prefix is the documented constant")
+	check(not Tileset.SPRITE_PREFIX:find(":"), "fromsprite: the prefix must stay filename-safe (no colon) — it doubles as a TileSurfaces .model.json filename")
+	check(Tileset.SPRITE_PREFIX ~= Tileset.TEXTURE_PREFIX, "fromsprite: the two prefixes are distinct — no collision between the Textures.luau and Sprites.luau namespaces")
+
+	-- FromTexture is already generic (any {name,asset,imageW,imageH}-shaped
+	-- table, regardless of which config it came from) — confirm a
+	-- Sprites.luau-SHAPED entry (extra sprite-only fields alongside the
+	-- paint-relevant ones) synthesizes identically to a Textures.luau one.
+	local spriteSet = Tileset.FromTexture({
+		name = "Test Object", asset = "rbxassetid://88883333",
+		imageW = 256, imageH = 256,
+		width = 1.5, height = 1.5, collision = true, interactable = true,
+	})
+	check(spriteSet ~= nil, "fromsprite: a Sprites.luau-shaped entry (extra sprite-only fields) still synthesizes")
+	check(spriteSet.tileW == 256 and spriteSet.tileH == 256, "fromsprite: tileW/tileH are still the real image size, unaffected by the sprite-only width/height fields")
+	end
+	run()
+end
+
+-- ============================================================
+-- Tileset.FromColor: synthesizes a REAL single-tile tileset from a plain
+-- 6-hex-digit color string, no Config lookup at all — a color is
+-- self-describing. Pure, same headless-testable discipline as FromTexture.
+-- ============================================================
+do
+	local run = function()
+	check(Tileset.FromColor(nil) == nil, "fromcolor: a nil hex resolves to nil")
+	check(Tileset.FromColor("") == nil, "fromcolor: an empty hex resolves to nil")
+	check(Tileset.FromColor("ABC") == nil, "fromcolor: a too-short hex resolves to nil")
+	check(Tileset.FromColor("ABCDEFF") == nil, "fromcolor: a too-long hex resolves to nil")
+	check(Tileset.FromColor("GGGGGG") == nil, "fromcolor: non-hex characters resolve to nil")
+
+	local red = Tileset.FromColor("FF0000")
+	check(red ~= nil, "fromcolor: a well-formed hex synthesizes")
+	check(red.colorR == 1 and red.colorG == 0 and red.colorB == 0, "fromcolor: colorR/G/B decode the hex correctly")
+	check(red.image == nil, "fromcolor: image is nil — there is no real texture")
+
+	local lower = Tileset.FromColor("ff0000")
+	check(lower ~= nil and lower.colorR == 1 and lower.colorG == 0 and lower.colorB == 0,
+		"fromcolor: hex parsing is case-insensitive")
+	check(lower.name == red.name, "fromcolor: name normalizes to the same uppercase form regardless of input case")
+
+	local mid = Tileset.FromColor("336699")
+	check(math.abs(mid.colorR - 0x33 / 255) < 1e-9
+		and math.abs(mid.colorG - 0x66 / 255) < 1e-9
+		and math.abs(mid.colorB - 0x99 / 255) < 1e-9,
+		"fromcolor: a mixed-channel hex decodes each byte independently")
+
+	-- imageW/imageH must be REAL numbers, not nil: Tileset.UVRect divides by
+	-- them unconditionally with no nil-guard, and SectorMeshBuilder calls
+	-- UVRect for every painted floor/ceiling cell before checking anything
+	-- else — nil here would crash the first-person mesh compiler the instant
+	-- a color cell exists in a map. Caught by direct trace before shipping,
+	-- not assumed; this assertion pins the fix down.
+	check(type(red.imageW) == "number" and red.imageW > 0
+		and type(red.imageH) == "number" and red.imageH > 0,
+		"fromcolor: imageW/imageH are real positive dummy numbers, never nil")
+	local uv = Tileset.UVRect(red, Tileset.TEXTURE_TILE_KEY)
+	check(uv ~= nil, "fromcolor: UVRect does not crash/nil-out on a color tileset's dummy dimensions")
+
+	check(red.cellW == Tileset.DEFAULT_TILE_PX and red.cellH == Tileset.DEFAULT_TILE_PX,
+		"fromcolor: cellW/cellH default to the standard 16px world footprint")
+	local big = Tileset.FromColor("00FF00", 32, 32)
+	check(big.cellW == 32 and big.cellH == 32, "fromcolor: explicit cellW/cellH override the 16px default")
+
+	check(Tileset.COLOR_PREFIX == "@color_", "fromcolor: the color-tileset prefix is the documented constant")
+	check(not Tileset.COLOR_PREFIX:find(":"), "fromcolor: the prefix must stay filename-safe (no colon)")
+	check(Tileset.COLOR_PREFIX ~= Tileset.TEXTURE_PREFIX and Tileset.COLOR_PREFIX ~= Tileset.SPRITE_PREFIX,
+		"fromcolor: the color prefix is distinct from the other two synthetic namespaces")
 	end
 	run()
 end

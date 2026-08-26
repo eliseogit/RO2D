@@ -10,6 +10,16 @@ crisp and first person is not. A 16px tile stretched across several studs gets
 bilinear-filtered into mush and nothing in the engine can stop it. The only
 lever is to hand the GPU more texels to smear.
 
+The top-down view's own crispness is a choice, not a given: it opts INTO hard
+pixel edges (`Enum.ResamplerMode.Pixelated`) everywhere GUI resampling is
+possible — the world raster, sprites, decals, the editor's tile preview, and
+the palette thumbnails — via one switch,
+`shared/TDFrame/Config/RenderSettings.luau`'s `topDownPixelated`. Flip it to
+`false` to trade that crispness for Roblox's normal bilinear smoothing
+instead, if a map's blockiness at low zoom bothers you more than the softness
+would. One flag, read at label-creation time by all of them, so the whole
+top-down view/editor always reads consistently either way.
+
 ---
 
 ## 1. Upscale the atlas with nearest-neighbour
@@ -174,17 +184,32 @@ one the console warns and names the missing path, and the margins render opaque.
 ## 5. Paint
 
 Run in Studio, `B` for the editor, `Y` for Surface Paint. The palette is on the
-right, with three tabs:
+right, with four tabs:
 
 - **Tiles** — the atlas workflow above. Click the header to cycle tilesets.
-  `L` switches layer (floor / ceiling / wall / floor background), `Shift+L`
-  toggles clip-to-sector, `Shift` erases, `Alt` eyedrops.
+  `L` switches layer (floor / ceiling / wall / floor background / wall
+  background), `Shift+L` toggles clip-to-sector, `Shift` erases, `Alt`
+  eyedrops. Wall background is first-person only, same as the wall layer
+  itself — it lets a wall tile's transparent margin show an EXPLICITLY
+  chosen texture instead of defaulting to the wall's own assigned one
+  (unlike floor background, this isn't fixing a black/void gap — a wall
+  already shows its own texture behind any painted tile for free — it's
+  purely for choosing something else there).
 - **Textures** — paint a `Config/Textures.luau` entry directly as a whole
   tile, skipping the atlas grid entirely. See step 6 below for what an entry
   needs before it shows up here.
-- **Decals** — click an entry to instantly place a decal at the cursor/
-  crosshair with that texture, the same one-shot action `5` already performs
-  — just with an explicit choice instead of inheriting the surface's own.
+- **Decals** — paint a decal-eligible `Config/Sprites.luau` entry as a whole
+  tile, the same way the Textures tab paints a `Config/Textures.luau` one.
+  See step 7 below. This does NOT place a decal entity — for that, press `5`
+  at the cursor/crosshair (inherits the surface's own texture; change it
+  afterward via the property panel's texture picker).
+- **Colors** — paint a flat color from `Config/Colors.luau`'s named preset
+  list, no texture asset needed at all. Renders correctly in the top-down
+  view, the editor preview, and the palette itself — **first-person support
+  isn't built yet**: a color-painted cell simply doesn't appear when
+  compiling first-person geometry, same as leaving a cell unpainted. Add
+  more presets to `Config/Colors.luau` (just a `name` + 6-digit `hex`, no id,
+  no dimensions, no `TileSurfaces` template — a color is self-describing).
 
 `X` exports the map; paste the result over the matching `World/*.luau`, keeping
 the `compiled._document = B` tail. **Painting is lost when the playtest ends
@@ -228,3 +253,26 @@ until it declares its size.
 Optional `cellW`/`cellH` on the same entry set the painted footprint in world
 px (default 16, the standard tile size) if you want the texture to paint
 larger than one cell — e.g. a big rug spanning 2×2 tiles.
+
+## 7. Paint a sprite/decal image as a tile
+
+The same idea as step 6, one config table over: a `Config/Sprites.luau`
+entry with a single real `asset` (no `directions`/`frames`/`sheet`) is
+paintable from the palette's Decals tab once it declares its real pixel
+dimensions too:
+
+```sh
+python3 tools/settileids.py --sprite test_object=YOUR_ID_HERE:256x256
+```
+
+Writes `asset`/`imageW`/`imageH` into that `Sprites.luau` entry and
+`shared/TDFrame/TileSurfaces/@sprite_test_object.model.json` — same
+one-command shape as `--texture`, same missing-template behavior (fine in
+2-D, warns and renders opaque in FP) if you skip it.
+
+This is entirely separate from that same sprite's use as a placeable
+object/billboard (`width`/`height`, `collision`, `interactable`, etc.) —
+declaring `imageW`/`imageH` only adds "paintable as a tile" on top, nothing
+about its existing behavior changes. A directional/animated/sheet sprite
+(no single top-level `asset`) is never eligible, the same rule the Decals
+tab and the property panel's own decal-texture picker already both use.

@@ -27,22 +27,33 @@
 -- than every frame, so the vertex/edge pooling discipline the overlay uses for
 -- its per-frame redraw would be pure overhead here.
 --
--- THREE MODES, one tab row (added on top of the original tileset-only
+-- FOUR MODES, one tab row (added on top of the original tileset-only
 -- design): "tiles" (the original per-tileset grid, unchanged) lets the brush
 -- paint from an atlas; "textures" lets it paint a raw Config/Textures.luau
 -- entry as a whole tile (see Tileset.FromTexture — a real texture needs
 -- imageW/imageH declared and a matching TileSurfaces template before it
 -- shows up here, same requirements a Tilesets.luau entry already has);
--- "decals" is NOT a paint mode at all — clicking an entry there instantly
--- PLACES a decal at the current mouse/crosshair (the same one-shot action
--- key `5` already performs), just with an explicit texture instead of
--- inheriting the surface's own. Switching tabs never resets the brush's
--- current tile/texture selection, only which grid is shown.
+-- "decals" is the SAME kind of paint source, sourced from decal-eligible
+-- Config/Sprites.luau entries instead (single real `asset`, no
+-- directions/frames/sheet, imageW/imageH declared — see Tileset.SPRITE_PREFIX)
+-- — clicking sets the brush exactly like "textures" does, it does NOT place
+-- an entity. Genuine decal-entity placement stays exactly where it always
+-- was: key `5` (optionally followed by the property panel to change a
+-- placed decal's own texture). "colors" is the same paint-source idea once
+-- more, sourced from Config/Colors.luau's named hex presets instead of any
+-- asset (see Tileset.FromColor/COLOR_PREFIX) — no dimensions or
+-- TileSurfaces template needed, since there's no real image to speak of;
+-- first-person rendering isn't implemented for colors yet (see
+-- SectorMeshBuilder's `set.colorR` skip-guard), 2-D/editor/palette only.
+-- Switching tabs never resets the brush's current tile/texture selection,
+-- only which grid is shown.
 local Tilesets = require(script.Parent.Parent.Config.Tilesets)
 local Textures = require(script.Parent.Parent.Config.Textures)
 local Sprites  = require(script.Parent.Parent.Config.Sprites)
+local Colors   = require(script.Parent.Parent.Config.Colors)
 local Tileset  = require(script.Parent.Tileset)
 local SectorAssetPicker = require(script.Parent.SectorAssetPicker)
+local RenderSettings = require(script.Parent.Parent.Config.RenderSettings)
 
 local SectorTilePalette = {}
 SectorTilePalette.__index = SectorTilePalette
@@ -66,10 +77,11 @@ local LAYER_LABEL = {
 	ceiling = "Ceiling",
 	wall    = "Wall (FP only)",
 	floorbg = "Floor Background",
+	wallbg  = "Wall Background (FP only)",
 }
 
-local MODE_LABEL = { tiles = "Tiles", textures = "Textures", decals = "Decals" }
-local MODE_ORDER = { "tiles", "textures", "decals" }
+local MODE_LABEL = { tiles = "Tiles", textures = "Textures", decals = "Decals", colors = "Colors" }
+local MODE_ORDER = { "tiles", "textures", "decals", "colors" }
 
 local COL_BG      = Color3.fromRGB(25, 25, 30)
 local COL_HEADER  = Color3.fromRGB(40, 40, 48)
@@ -79,11 +91,20 @@ local COL_SEL     = Color3.fromRGB(255, 210, 90)   -- matches the overlay's sele
 local COL_ERR     = Color3.fromRGB(255, 120, 120)
 local COL_THUMB   = Color3.fromRGB(60, 60, 68)
 
--- Stand-in colour for a tile with no artwork yet. The HASH lives in
--- Tileset.PlaceholderHSV (pure numbers, headless-testable); this only turns it
--- into a Color3, so the palette, the editor overlay and the gameplay raster all
--- agree on what an unpainted-art tile looks like.
-function SectorTilePalette.PlaceholderColor(tileKey: string): Color3
+local TOPDOWN_RESAMPLE = if RenderSettings.topDownPixelated
+	then Enum.ResamplerMode.Pixelated
+	else Enum.ResamplerMode.Default
+
+-- Stand-in colour for a tile with no artwork yet: an explicit colour (from
+-- Tileset.FromColor, `set` non-nil and set.colorR present) wins; otherwise
+-- the HASH lives in Tileset.PlaceholderHSV (pure numbers, headless-testable).
+-- Either way the palette, the editor overlay and the gameplay raster all
+-- agree on what an unpainted-art (or deliberately flat-coloured) tile looks
+-- like.
+function SectorTilePalette.PlaceholderColor(set, tileKey: string): Color3
+	if set and set.colorR then
+		return Color3.new(set.colorR, set.colorG, set.colorB)
+	end
 	return Color3.fromHSV(Tileset.PlaceholderHSV(tileKey))
 end
 
@@ -107,6 +128,24 @@ local function paintableTextureNames(): { string }
 	for key, entry in pairs(Textures) do
 		if entry.imageW and entry.imageH and not SectorAssetPicker.HasPlaceholder(entry) then
 			names[#names + 1] = key
+		end
+	end
+	table.sort(names)
+	return names
+end
+
+-- Sorted keys of Config/Sprites.luau entries currently paintable as a whole
+-- tile: decal-eligible (real single `asset`, no directions/frames/sheet —
+-- the same filter SectorAssetPicker.AddEntries already applies with
+-- requireAsset=true) AND both imageW/imageH declared.
+local function paintableSpriteNames(): { string }
+	local entries = {}
+	SectorAssetPicker.AddEntries(entries, Sprites, true)
+	local names = {}
+	for _, e in ipairs(entries) do
+		local cfg = Sprites[e.key]
+		if cfg.imageW and cfg.imageH then
+			names[#names + 1] = e.key
 		end
 	end
 	table.sort(names)
@@ -175,8 +214,8 @@ function SectorTilePalette.new(screenGui)
 	-- cut to their sector. Buttons rather than keybind-only affordances because
 	-- both change what a click DOES, and an invisible mode is the kind of thing
 	-- an author discovers by painting a ceiling onto a floor. `L` and `Shift+L`
-	-- drive the same two toggles. Hidden entirely in "decals" mode — neither
-	-- concept applies to placing a decal (see _refreshMode).
+	-- drive the same two toggles. Visible in every mode — Tiles/Textures/Decals
+	-- are all paint sources, so which surface/clip state applies always matters.
 	local layerBtn = Instance.new("TextButton")
 	layerBtn.Name                   = "Layer"
 	layerBtn.Position               = UDim2.fromOffset(0, TAB_H + HEADER_H)
@@ -261,8 +300,7 @@ function SectorTilePalette.new(screenGui)
 		_mode      = "tiles",
 		_setName   = nil,   -- currently browsed/selected tileset (or "@texture_<key>")
 		_tileKey   = nil,   -- currently selected tile key (or Tileset.TEXTURE_TILE_KEY)
-		_onPick    = nil,   -- fn(setName, tileKey) — fired on a Tiles/Textures click
-		_onDecalPick = nil, -- fn(entry) — fired on a Decals click (places, doesn't select)
+		_onPick    = nil,   -- fn(setName, tileKey) — fired on a Tiles/Textures/Decals click
 		_onLayer   = nil,   -- fn() — fired when the layer button is clicked
 		_onClip    = nil,   -- fn() — fired when the clip button is clicked
 		_conns     = {},
@@ -308,20 +346,11 @@ function SectorTilePalette.new(screenGui)
 	return self
 end
 
--- fn(setName, tileKey) — fired when the creator clicks a Tiles or Textures
--- entry (both set the brush; see the module header for why Decals is
--- different).
+-- fn(setName, tileKey) — fired when the creator clicks a Tiles, Textures, or
+-- Decals entry — all three set the brush the same way (see the module
+-- header for why Decals is not an instant-place action).
 function SectorTilePalette:SetPickCallback(fn)
 	self._onPick = fn
-end
-
--- fn(entry) — fired when the creator clicks a Decals entry. entry is the
--- {key, label, asset} shape SectorAssetPicker.AddEntries produces — the
--- caller (GameManager) reads entry.asset to place a decal immediately, the
--- same one-shot action key `5` already performs, just with this texture
--- instead of inheriting the surface's own.
-function SectorTilePalette:SetDecalPickCallback(fn)
-	self._onDecalPick = fn
 end
 
 -- fn() — fired when the layer button is clicked. The palette does NOT change
@@ -370,12 +399,12 @@ end
 
 -- Compares each pooled button's key against whatever identifies "selected"
 -- for the CURRENT mode: a tile key within one browsed tileset (tiles), or a
--- whole synthesized tileset name (textures, where every button IS its own
--- one-tile tileset, so _tileKey is always Tileset.TEXTURE_TILE_KEY and gives
--- no discrimination on its own). Decals mode pools no keyed selection at all
--- — clicking there places, it doesn't select a persistent brush state.
+-- whole synthesized tileset name (textures, decals, AND colors, where every
+-- button IS its own one-tile tileset, so _tileKey is always
+-- Tileset.TEXTURE_TILE_KEY and gives no discrimination on its own).
+local WHOLE_TILE_MODES = { textures = true, decals = true, colors = true }
 function SectorTilePalette:_refreshHighlight()
-	local selected = if self._mode == "textures" then self._setName else self._tileKey
+	local selected = if WHOLE_TILE_MODES[self._mode] then self._setName else self._tileKey
 	for key, btn in pairs(self._buttons) do
 		btn.BorderSizePixel = if key == selected then 2 else 0
 		btn.BorderColor3    = COL_SEL
@@ -424,9 +453,17 @@ function SectorTilePalette:ShowTileset(setName: string?)
 	-- mis-authored tileset is ever touched.
 	local ok, errs = Tileset.Validate(set, setName)
 	local placeholder = Tileset.IsPlaceholder(set)
+	-- A color tileset (Tileset.FromColor) is ALSO a "placeholder" by
+	-- IsPlaceholder's definition (no real .image) — distinguished here so an
+	-- eyedropped color cell (SetSelection always lands in "tiles" mode, the
+	-- only mode ShowTileset serves) doesn't get mislabeled "unfinished" art.
+	local isColor = placeholder and set.colorR ~= nil
 	if not ok then
 		self._footer.Text = errs[1]
 		self._footer.TextColor3 = COL_ERR
+	elseif isColor then
+		self._footer.Text = ""
+		self._footer.TextColor3 = COL_DIM
 	elseif placeholder then
 		self._footer.Text = "Placeholder art — paint now, point `image` at real artwork later."
 		self._footer.TextColor3 = COL_DIM
@@ -444,13 +481,17 @@ function SectorTilePalette:ShowTileset(setName: string?)
 		local btn = Instance.new("ImageButton")
 		btn.Name             = "Tile_" .. tileKey
 		btn.LayoutOrder      = i
-		btn.BackgroundColor3 = SectorTilePalette.PlaceholderColor(tileKey)
+		btn.BackgroundColor3 = SectorTilePalette.PlaceholderColor(set, tileKey)
 		btn.BorderSizePixel  = 0
 		btn.AutoButtonColor  = true
 		btn.ScaleType        = Enum.ScaleType.Stretch
-		btn.ResampleMode     = Enum.ResamplerMode.Pixelated
+		btn.ResampleMode     = TOPDOWN_RESAMPLE
 		btn.ZIndex           = 72
-		if placeholder then
+		if isColor then
+			-- A deliberately-chosen flat color: the swatch background IS the
+			-- whole thumbnail, no label — unlike unfinished placeholder art,
+			-- there's nothing here that needs a name to stay tellable apart.
+		elseif placeholder then
 			-- No artwork: the hashed swatch IS the thumbnail, labelled so tiles
 			-- stay tellable apart while blocking out a level.
 			local lbl = Instance.new("TextLabel")
@@ -527,7 +568,7 @@ function SectorTilePalette:_showTextures()
 		btn.BorderSizePixel  = 0
 		btn.AutoButtonColor  = true
 		btn.ScaleType        = Enum.ScaleType.Stretch
-		btn.ResampleMode     = Enum.ResamplerMode.Pixelated
+		btn.ResampleMode     = TOPDOWN_RESAMPLE
 		btn.ZIndex           = 72
 		local px, py, pw, ph = Tileset.PixelRect(set, Tileset.TEXTURE_TILE_KEY)
 		btn.Image           = set.image
@@ -551,55 +592,117 @@ function SectorTilePalette:_showTextures()
 	self:_refreshHighlight()
 end
 
--- Populates the grid with every decal-eligible entry (Textures.luau entries
--- plus Sprites.luau entries with a real single asset id — the exact set
--- SectorEditPanel's own decal picker already computes, via the same shared
--- SectorAssetPicker.AddEntries). Clicking one is NOT a brush pick: it fires
--- _onDecalPick(entry) immediately, placing a decal at the current mouse/
--- crosshair with that entry's texture, the same one-shot action key `5`
--- already performs. No selection/highlight state — nothing here persists
--- as "the current brush."
+-- Populates the grid with one thumbnail per paintable Config/Sprites.luau
+-- entry (decal-eligible: real single `asset`, no directions/frames/sheet —
+-- AND imageW/imageH declared, real art) — each is its OWN single-tile
+-- synthesized tileset (see Tileset.FromTexture via Tileset.SPRITE_PREFIX),
+-- so clicking one selects the whole "@sprite_<key>" / TEXTURE_TILE_KEY pair
+-- as the brush, exactly like picking a tile in "textures" mode. Layout/
+-- thumbnail/click construction deliberately mirrors _showTextures()'s own —
+-- painting is painting, regardless of which config table the art came from.
+-- Genuine decal-ENTITY placement (an independent, positioned, rotatable
+-- object) is untouched by this and stays reachable only via key `5`.
 function SectorTilePalette:_showDecals()
 	for _, b in pairs(self._buttons) do
 		b:Destroy()
 	end
 	table.clear(self._buttons)
 
-	local entries = {}
-	SectorAssetPicker.AddEntries(entries, Textures, false)
-	SectorAssetPicker.AddEntries(entries, Sprites, true)
-	table.sort(entries, function(a, b) return a.label < b.label end)
-
+	local names = paintableSpriteNames()
 	self._header.Text = "Decals"
-	if #entries == 0 then
-		self._footer.Text = "No decal-eligible textures/sprites configured."
+	if #names == 0 then
+		self._footer.Text = "No sprites declare imageW/imageH yet — see tools/README.md."
 		self._footer.TextColor3 = COL_ERR
 		self._grid.CanvasSize = UDim2.fromOffset(0, 0)
 		return
 	end
-	self._footer.Text = "Click to place a decal at the cursor/crosshair."
+	self._footer.Text = ""
 	self._footer.TextColor3 = COL_DIM
 
-	for i, entry in ipairs(entries) do
+	for i, key in ipairs(names) do
+		local setName = Tileset.SPRITE_PREFIX .. key
+		local set = Tileset.Get(setName)
 		local btn = Instance.new("ImageButton")
-		btn.Name             = "Decal_" .. entry.key
+		btn.Name             = "Sprite_" .. key
 		btn.LayoutOrder      = i
 		btn.BackgroundColor3 = COL_THUMB
 		btn.BorderSizePixel  = 0
 		btn.AutoButtonColor  = true
-		-- Fit, not Stretch: decal-eligible art (raw textures, single sprites)
-		-- isn't a known-square atlas crop the way a tile thumbnail is, so
-		-- preserve its real aspect ratio rather than distorting it.
-		btn.ScaleType        = Enum.ScaleType.Fit
-		btn.ResampleMode     = Enum.ResamplerMode.Pixelated
+		btn.ScaleType        = Enum.ScaleType.Stretch
+		btn.ResampleMode     = TOPDOWN_RESAMPLE
 		btn.ZIndex           = 72
-		btn.Image            = entry.asset or ""
+		local px, py, pw, ph = Tileset.PixelRect(set, Tileset.TEXTURE_TILE_KEY)
+		btn.Image           = set.image
+		btn.ImageRectOffset = Vector2.new(px, py)
+		btn.ImageRectSize   = Vector2.new(pw, ph)
 		btn.Parent = self._grid
-		self._buttons[entry.key] = btn
+		self._buttons[setName] = btn
 
 		table.insert(self._conns, btn.MouseButton1Click:Connect(function()
-			if self._onDecalPick then
-				self._onDecalPick(entry)
+			self._setName, self._tileKey = setName, Tileset.TEXTURE_TILE_KEY
+			self:_refreshHighlight()
+			if self._onPick then
+				self._onPick(setName, Tileset.TEXTURE_TILE_KEY)
+			end
+		end))
+	end
+
+	local rowH = TILE_PX + TILE_PAD
+	local perRow = math.max(1, math.floor((PANEL_W - TILE_PAD) / rowH))
+	self._grid.CanvasSize = UDim2.fromOffset(0, math.ceil(#names / perRow) * rowH + TILE_PAD)
+	self:_refreshHighlight()
+end
+
+-- Populates the grid with one swatch per Config/Colors.luau entry — flat
+-- BackgroundColor3 buttons, not cropped thumbnails (there is no atlas to
+-- crop; Tileset.Get("@color_<hex>") synthesizes a real one-tile tileset via
+-- Tileset.FromColor purely so every OTHER function in Tileset.luau treats it
+-- like any other tileset, but nothing here needs its PixelRect). Clicking
+-- one selects the whole "@color_<hex>" / TEXTURE_TILE_KEY pair as the brush,
+-- exactly like picking a tile in "textures"/"decals" mode — a color is
+-- painted, never placed, same as every other tab.
+function SectorTilePalette:_showColors()
+	for _, b in pairs(self._buttons) do
+		b:Destroy()
+	end
+	table.clear(self._buttons)
+
+	local entries = {}
+	for key, entry in pairs(Colors) do
+		entries[#entries + 1] = { key = key, name = entry.name or key, hex = entry.hex }
+	end
+	table.sort(entries, function(a, b) return a.name < b.name end)
+
+	self._header.Text = "Colors"
+	if #entries == 0 then
+		self._footer.Text = "No colors configured. Add one to Config/Colors.luau."
+		self._footer.TextColor3 = COL_ERR
+		self._grid.CanvasSize = UDim2.fromOffset(0, 0)
+		return
+	end
+	self._footer.Text = ""
+	self._footer.TextColor3 = COL_DIM
+
+	for i, entry in ipairs(entries) do
+		local setName = Tileset.COLOR_PREFIX .. entry.hex
+		local set = Tileset.Get(setName)
+		local btn = Instance.new("ImageButton")
+		btn.Name             = "Color_" .. entry.key
+		btn.LayoutOrder      = i
+		btn.BackgroundColor3 = if set then SectorTilePalette.PlaceholderColor(set, Tileset.TEXTURE_TILE_KEY)
+			else Color3.new(1, 0, 1)  -- malformed hex in Config/Colors.luau: loud, not silent
+		btn.BorderSizePixel  = 0
+		btn.AutoButtonColor  = true
+		btn.Image            = ""
+		btn.ZIndex           = 72
+		btn.Parent = self._grid
+		self._buttons[setName] = btn
+
+		table.insert(self._conns, btn.MouseButton1Click:Connect(function()
+			self._setName, self._tileKey = setName, Tileset.TEXTURE_TILE_KEY
+			self:_refreshHighlight()
+			if self._onPick then
+				self._onPick(setName, Tileset.TEXTURE_TILE_KEY)
 			end
 		end))
 	end
@@ -607,6 +710,7 @@ function SectorTilePalette:_showDecals()
 	local rowH = TILE_PX + TILE_PAD
 	local perRow = math.max(1, math.floor((PANEL_W - TILE_PAD) / rowH))
 	self._grid.CanvasSize = UDim2.fromOffset(0, math.ceil(#entries / perRow) * rowH + TILE_PAD)
+	self:_refreshHighlight()
 end
 
 function SectorTilePalette:Open()
@@ -617,10 +721,12 @@ end
 -- Shared by Open() and _setMode() — re-populates whichever grid the current
 -- mode calls for, without changing the mode itself.
 function SectorTilePalette:_refreshMode()
-	local showLayerRow = self._mode ~= "decals"
-	self._layerBtn.Visible = showLayerRow
-	self._clipBtn.Visible  = showLayerRow
-	local gridY = TAB_H + HEADER_H + (if showLayerRow then LAYER_H else 0)
+	-- All three modes are paint sources now (Tiles/Textures/Decals all set
+	-- the brush), so the Layer/Clip row is always relevant — which surface
+	-- you're about to paint on doesn't depend on which tab supplies the art.
+	self._layerBtn.Visible = true
+	self._clipBtn.Visible  = true
+	local gridY = TAB_H + HEADER_H + LAYER_H
 	self._grid.Position = UDim2.fromOffset(0, gridY)
 	self._grid.Size     = UDim2.new(1, 0, 1, -(gridY + FOOTER_H))
 	self:_refreshTabHighlight()
@@ -629,6 +735,8 @@ function SectorTilePalette:_refreshMode()
 		self:ShowTileset(self._setName or tilesetNames()[1])
 	elseif self._mode == "textures" then
 		self:_showTextures()
+	elseif self._mode == "colors" then
+		self:_showColors()
 	else
 		self:_showDecals()
 	end

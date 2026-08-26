@@ -1081,11 +1081,7 @@ function GameManager.Init()
 	-- camera). lastFpHit.x/y stands in for the 2-D mouse position — it
 	-- already lands exactly on the target surface (see the FP click-select
 	-- connection above), so no new correlation step is needed here either.
-	-- texOverride (decal only): see SectorEditOverlay:_createAtMouse's own
-	-- doc comment — the palette's Decals section passes a picked texture
-	-- through here; every other caller (including the `5` keybind) omits it
-	-- and gets today's inherit-from-surface behavior unchanged.
-	local function createAtFpHit(kind: string, texOverride: string?)
+	local function createAtFpHit(kind: string)
 		if not lastFpHit then
 			warn("[TDFrame] can't place " .. kind .. ": crosshair isn't hitting anything within range")
 			return
@@ -1113,7 +1109,7 @@ function GameManager.Init()
 					warn("[TDFrame] can't place a decal: crosshair isn't over any sector")
 					return
 				end
-				local floorTex = texOverride or currentDocument:GetSector(sectorId).floorTex
+				local floorTex = currentDocument:GetSector(sectorId).floorTex
 				newId = currentDocument:AddDecal(SectorEditDefaults.Decal(wx, wy, sectorId, floorTex))
 			elseif lastFpHit.kind == "wall" then
 				local tol = 12  -- world px; matches the FP click-select handler's own edge tolerance
@@ -1128,7 +1124,7 @@ function GameManager.Init()
 				local u0 = u - width / 2
 				local v0 = lastFpHit.z - sec.floorZ - height / 2  -- real aim height from the 3-D ray hit
 				newId = currentDocument:AddDecal(SectorEditDefaults.DecalWall(
-					sectorId, holeIndex, edgePos, u0, v0, texOverride or sec.wallTex))
+					sectorId, holeIndex, edgePos, u0, v0, sec.wallTex))
 			else
 				warn("[TDFrame] can't place a decal here — aim at a floor or wall")
 				return
@@ -1147,7 +1143,10 @@ function GameManager.Init()
 	local function fpHitPaintable(hit): boolean
 		if not hit then return false end
 		local layer = editOverlay:GetPaintLayer()
-		if layer == "wall" then return hit.kind == "wall" end
+		-- "wallbg" paints THROUGH the same wall-hit addressing "wall" does —
+		-- it's still a wall cell being resolved, just routed to the
+		-- background write target once resolved (see _paintWallCell).
+		if layer == "wall" or layer == "wallbg" then return hit.kind == "wall" end
 		return hit.kind == layer
 	end
 
@@ -1174,7 +1173,8 @@ function GameManager.Init()
 	-- armed. Shared by the click that starts a stroke and the per-frame advance
 	-- while it is held, so the two can never diverge on what "paintable" means.
 	local function paintStrokeAtFp(hit, camX, camY)
-		if editOverlay:GetPaintLayer() == "wall" then
+		local layer = editOverlay:GetPaintLayer()
+		if layer == "wall" or layer == "wallbg" then
 			local sectorId = wallPaintSectorFp(hit, camX, camY)
 			if sectorId then
 				editOverlay:PaintWallStrokeAt(hit.x, hit.y, hit.z, sectorId)
@@ -1332,6 +1332,70 @@ function GameManager.Init()
 		}
 	end)
 
+	-- THE framework switch: 2-D top-down <-> first person, in place. One mover
+	-- drives both views, so only facing needs translating. Shared by the G
+	-- keycode (InputBegan, below) and MobileControls' "G" button (polled in
+	-- "playing"'s onUpdate) so the two input paths can never drift apart —
+	-- the mobile button existed since before this toggle did and was never
+	-- wired to it, which is exactly the bug this extraction fixes.
+	local function toggleViewMode()
+		local cur = stateMachine:GetCurrent()
+		if cur ~= "playing" and cur ~= "editing" then return end
+		if viewMode == "topdown" then
+			viewMode = "fp"
+			look:SetPosition(mover:GetPosition())
+			look:SetFacingFromString(facing2d)
+			eyeZ = mover:GetEyeZ() / 16
+			-- Editing always free-flies in FP (there's nothing to walk
+			-- on while placing/moving geometry); normal play starts
+			-- walking, as before.
+			flyMode = cur == "editing"
+			fpMouseUnlocked = false
+			interactionHandler:SetFacingProvider(look)
+			enterFpView()
+			-- Same reasoning as "editing"'s onEnter: editOverlay's own
+			-- input connection is gated only on container visibility,
+			-- not viewMode, so it must be explicitly hidden here too
+			-- or every 2-D-scoped keybind double-fires against the
+			-- FP-mirror handlers below.
+			if cur == "editing" then
+				-- Paint MODE and the palette survive the view switch —
+				-- painting works in FP too, so dropping them here would
+				-- make G silently disarm the brush. Hide() still flushes
+				-- any in-flight stroke, so a drag interrupted by G
+				-- commits what it already painted rather than leaving
+				-- those cells uncompiled.
+				editOverlay:Hide()
+			end
+		else
+			viewMode = "topdown"
+			facing2d = look:GetFacing()
+			interactionHandler:SetFacingProvider(nil)
+			-- Leaving FP mid-drag must not leave a stale drag armed —
+			-- same defensive-reset category as "editing"'s own onEnter/
+			-- onExit (see fpDraggingDecal's header note).
+			fpDraggingDecal = nil
+			if flyMode then
+				-- Ground the mover under the flight position first.
+				flyMode = false
+				local px, py = look:GetPosition()
+				mover:Teleport(px, py, eyeZ * 16 - EYE_PX)
+			end
+			exitFpView()
+			if cur == "editing" then
+				-- editOverlay owns the top-down editing view, not
+				-- topDown's gameplay raster (see its own header note
+				-- on why layering on top of topDown never worked) —
+				-- topDown:Show() here would reveal a frozen raster
+				-- instead, since nothing calls topDown:Update() while
+				-- editing.
+				editOverlay:Show(currentDocument)
+			else
+				topDown:Show()
+			end
+		end
+	end
+
 	-- 9. States.
 	stateMachine = GameStateMachine.new()
 
@@ -1384,13 +1448,17 @@ function GameManager.Init()
 		onUpdate = function(dt)
 			if transitioning then return end
 			-- Mobile buttons: P pause, Z interact (keyboard Z/Return/E are
-			-- bound inside InteractionHandler itself).
+			-- bound inside InteractionHandler itself), G view toggle (mirrors
+			-- the keyboard G keycode below — see toggleViewMode's own note).
 			if mobileControls:GetButtonPressed("P") then
 				stateMachine:Enter("paused")
 				return
 			end
 			if mobileControls:GetButtonPressed("Z") then
 				interactionHandler:_onPressed()
+			end
+			if mobileControls:GetButtonPressed("G") then
+				toggleViewMode()
 			end
 			dialogueBox:Update(dt)
 			local dialogueActive = dialogueBox:IsActive()
@@ -1702,8 +1770,9 @@ function GameManager.Init()
 						local setName, tileKey = editOverlay:GetPaintTile()
 						local layer = editOverlay:GetPaintLayer()
 						local clip = if editOverlay:GetPaintUnclipped() then " NO-CLIP" else ""
-						editorBanner.Text = if layer == "wall"
-							then "  SURFACE PAINT [wall]: first-person only (G) — L to switch layer, Y to exit"
+						editorBanner.Text = if layer == "wall" or layer == "wallbg"
+							then string.format(
+								"  SURFACE PAINT [%s]: first-person only (G) — L to switch layer, Y to exit", layer)
 							elseif not tileKey
 							then "  SURFACE PAINT: no tile selected — pick one from the palette, Y to exit"
 							else string.format(
@@ -1849,7 +1918,8 @@ function GameManager.Init()
 				local cx, cy = look:GetPosition()
 				if UserInputService:IsKeyDown(Enum.KeyCode.LeftAlt)
 					or UserInputService:IsKeyDown(Enum.KeyCode.RightAlt) then
-					if editOverlay:GetPaintLayer() == "wall" then
+					local layer = editOverlay:GetPaintLayer()
+					if layer == "wall" or layer == "wallbg" then
 						local sectorId = wallPaintSectorFp(lastFpHit, cx, cy)
 						if sectorId then
 							editOverlay:EyedropWallAt(lastFpHit.x, lastFpHit.y, lastFpHit.z, sectorId)
@@ -2016,63 +2086,7 @@ function GameManager.Init()
 				stateMachine:Enter("playing")
 			end
 		elseif input.KeyCode == Enum.KeyCode.G then
-			-- THE framework switch: 2-D top-down <-> first person, in place.
-			-- One mover drives both views, so only facing needs translating.
-			if cur == "playing" or cur == "editing" then
-				if viewMode == "topdown" then
-					viewMode = "fp"
-					look:SetPosition(mover:GetPosition())
-					look:SetFacingFromString(facing2d)
-					eyeZ = mover:GetEyeZ() / 16
-					-- Editing always free-flies in FP (there's nothing to walk
-					-- on while placing/moving geometry); normal play starts
-					-- walking, as before.
-					flyMode = cur == "editing"
-					fpMouseUnlocked = false
-					interactionHandler:SetFacingProvider(look)
-					enterFpView()
-					-- Same reasoning as "editing"'s onEnter: editOverlay's own
-					-- input connection is gated only on container visibility,
-					-- not viewMode, so it must be explicitly hidden here too
-					-- or every 2-D-scoped keybind double-fires against the
-					-- FP-mirror handlers below.
-					if cur == "editing" then
-						-- Paint MODE and the palette survive the view switch —
-						-- painting works in FP too, so dropping them here would
-						-- make G silently disarm the brush. Hide() still flushes
-						-- any in-flight stroke, so a drag interrupted by G
-						-- commits what it already painted rather than leaving
-						-- those cells uncompiled.
-						editOverlay:Hide()
-					end
-				else
-					viewMode = "topdown"
-					facing2d = look:GetFacing()
-					interactionHandler:SetFacingProvider(nil)
-					-- Leaving FP mid-drag must not leave a stale drag armed —
-					-- same defensive-reset category as "editing"'s own onEnter/
-					-- onExit (see fpDraggingDecal's header note).
-					fpDraggingDecal = nil
-					if flyMode then
-						-- Ground the mover under the flight position first.
-						flyMode = false
-						local px, py = look:GetPosition()
-						mover:Teleport(px, py, eyeZ * 16 - EYE_PX)
-					end
-					exitFpView()
-					if cur == "editing" then
-						-- editOverlay owns the top-down editing view, not
-						-- topDown's gameplay raster (see its own header note
-						-- on why layering on top of topDown never worked) —
-						-- topDown:Show() here would reveal a frozen raster
-						-- instead, since nothing calls topDown:Update() while
-						-- editing.
-						editOverlay:Show(currentDocument)
-					else
-						topDown:Show()
-					end
-				end
-			end
+			toggleViewMode()
 		elseif input.KeyCode == Enum.KeyCode.N then
 			-- Debug: cycle through the compiled maps in place.
 			if cur == "playing" and #sectorMaps > 1 then
@@ -2257,21 +2271,6 @@ function GameManager.Init()
 	bindEditorKey("TDFrame_DecalKey", Enum.KeyCode.Five, "decal")
 	bindEditorKey("TDFrame_SoundKey", Enum.KeyCode.Six, "sound")
 	bindEditorKey("TDFrame_CamCueKey", Enum.KeyCode.Seven, "camcue")
-
-	-- Palette-driven decal placement (SectorTilePalette's Decals tab): the
-	-- SAME one-shot creation `bindEditorKey` above uses for key `5`, just
-	-- triggered by a grid click instead of a keypress, with an explicit
-	-- texture instead of inheriting the surface's own. Placed here (not with
-	-- the palette's other callback wiring earlier in Init) because it needs
-	-- `createAtFpHit` and `viewMode`, both declared later in this function
-	-- than the palette itself is constructed.
-	tilePalette:SetDecalPickCallback(function(entry)
-		if viewMode == "fp" then
-			createAtFpHit("decal", entry.asset)
-		else
-			editOverlay:CreateAtMouse("decal", entry.asset)
-		end
-	end)
 
 	-- Copy (C) / Paste (P): same proactive ContextActionService priority-Sink
 	-- insurance as bindEditorKey above, even though neither is a KNOWN
