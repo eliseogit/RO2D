@@ -26,7 +26,10 @@ trap 'rm -f "$GEN" "$OUT"' EXIT
 	echo 'end)()'
 	# SectorDocument requires Tileset (surface tiles need its cell math), so it
 	# must be inlined FIRST — a stripped require resolves to the harness local of
-	# the same name, which has to already be in scope.
+	# the same name, which has to already be in scope. Compile resolves SHEET
+	# cells through Tileset.Get, so its stripped Config/Tilesets require gets an
+	# empty registry to index (see sector-smoke.sh).
+	echo 'local Tilesets = {}'
 	echo 'local Tileset = (function()'
 	grep -v "require(script" "$TD/Core/Tileset.luau"
 	echo 'end)()'
@@ -87,7 +90,10 @@ SERIALIZED="$(luau "$GEN")"
 	echo 'end)()'
 	# SectorDocument requires Tileset (surface tiles need its cell math), so it
 	# must be inlined FIRST — a stripped require resolves to the harness local of
-	# the same name, which has to already be in scope.
+	# the same name, which has to already be in scope. Compile resolves SHEET
+	# cells through Tileset.Get, so its stripped Config/Tilesets require gets an
+	# empty registry to index (see sector-smoke.sh).
+	echo 'local Tilesets = {}'
 	echo 'local Tileset = (function()'
 	grep -v "require(script" "$TD/Core/Tileset.luau"
 	echo 'end)()'

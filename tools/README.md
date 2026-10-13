@@ -211,9 +211,11 @@ right, with four tabs:
   more presets to `Config/Colors.luau` (just a `name` + 6-digit `hex`, no id,
   no dimensions, no `TileSurfaces` template — a color is self-describing).
 
-`X` exports the map; paste the result over the matching `World/*.luau`, keeping
-the `compiled._document = B` tail. **Painting is lost when the playtest ends
-unless you export.**
+`X` exports the map; paste everything between the `=== Export ===`/`=== End
+Export ===` markers over the WHOLE matching `World/*.luau` file — the printed
+block is a complete file on its own (require line included), so this also
+works for a brand new map that doesn't have an existing file to paste into
+yet. **Painting is lost when the playtest ends unless you export.**
 
 ## 6. Paint a raw texture as a tile (skip the atlas)
 
@@ -276,3 +278,71 @@ declaring `imageW`/`imageH` only adds "paintable as a tile" on top, nothing
 about its existing behavior changes. A directional/animated/sheet sprite
 (no single top-level `asset`) is never eligible, the same rule the Decals
 tab and the property panel's own decal-texture picker already both use.
+
+## 8. Start a new map
+
+```sh
+python3 tools/newmap.py Warehouse1
+python3 tools/newmap.py Warehouse1 --size 320x320 --ceil-z 64
+```
+
+Writes `World/<Name>.luau` (one box sector, spawn at its center) and
+registers it in `GameManager.luau` — a map that isn't in `GameManager`'s
+`sectorMaps` list is invisible in-game even if it compiles cleanly, with no
+error anywhere, so this is one command instead of two easy-to-half-forget
+manual edits. Refuses to touch a `World/<Name>.luau` that already exists;
+safe to re-run on a name whose file already exists to fill in a
+`GameManager.luau` registration that's missing or only half-done.
+
+In Studio: `B` for the editor, `N` cycles maps until the new one shows up,
+then draw/paint as usual and `X` to export when done.
+
+## 9. Show a split sheet as one tileset
+
+A sheet cut into pieces by `atlassplit.py` shows up in the palette as one entry
+per piece, and the cut lines follow Roblox's 1024px cap, not the art — one wall
+set can end up across three pieces. A **full-sheet entry** puts them back
+together: the palette shows the original sheet in its own layout, and you paint
+from it directly.
+
+```lua
+Tilesets["schoolhorror"] = {
+    name  = "School Horror (full sheet)",
+    cellW = 16, cellH = 16,            -- must match every piece
+    sheet = {
+        cols = 60, rows = 32,          -- the ORIGINAL sheet's tile grid
+        pieces = {                     -- where each piece sits; first match wins
+            { set = "schoolhorror_1hi_00", col = 2, row = 0 },
+            { set = "schoolhorror_1",      col = 2, row = 0 },
+            -- ...
+        },
+        used = { ... },                -- from sheetmask.py, below
+        regions = {},                  -- made in the editor, see below
+    },
+}
+```
+
+Piece `col`/`row` are the "source tile cols/rows" `atlassplit.py` printed for
+that piece. Where two pieces overlap (a hi-res re-export of part of a piece),
+list the one you want to win first.
+
+Paint from a sheet stores **sheet** coordinates, and the engine looks up the
+piece when the map compiles. So re-cutting or re-scaling the sheet later is
+an edit to `pieces` — painted maps don't need migrating. The pieces stop
+appearing in the palette's tileset list but keep working, so maps painted from
+them before the sheet existed are unaffected; Alt+click on such a cell moves the
+brush onto the sheet.
+
+**Hide the empty cells.** The game can't read pixels out of an uploaded image,
+so generate the `used` mask from the original PNG once:
+
+```sh
+python3 tools/sheetmask.py "Horror School CLIP FILE v1.4.png" --tile 32
+```
+
+**Regions** are optional named rectangles of the sheet. In the palette, drag
+across tiles and click **Save** to name one; pick it from the region menu to
+jump to it; **Edit** renames it or redraws it (drag a new rectangle, then
+Enter); **Del** (click twice) removes it. Like paint, they last until you
+export: `X` prints a `REGIONS:<sheet>` block for each sheet you changed —
+paste it over the matching block in `Config/Tilesets.luau`.

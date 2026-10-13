@@ -1,5 +1,6 @@
 -- SectorEditOverlay: top-down level-editor camera + vector overlay + vertex
--- picking UI. Owns the free pan/zoom editor camera and renders a SELF-
+-- picking UI. Owns the free pan/zoom editor camera (WASD or middle-mouse-
+-- drag to pan, wheel to zoom) and renders a SELF-
 -- CONTAINED view (opaque background + grid + the live SectorDocument as
 -- vector handles) — it does NOT layer on top of SectorTopDown's normal
 -- gameplay raster. Turns a click into a SectorEditPicking2D query + a visual
@@ -45,6 +46,10 @@ SectorEditOverlay.__index = SectorEditOverlay
 
 local CANVAS_W, CANVAS_H = 960, 540  -- matches Renderer's canvas coordinate space
 local ZOOM_MIN, ZOOM_MAX = 0.25, 8
+-- WASD camera pan, canvas px/sec at zoom=1 (scaled by /zoom same as
+-- drag-pan below, so it covers roughly the same fraction of the view
+-- per second regardless of zoom level).
+local KEY_PAN_SPEED = 500
 local ZOOM_STEP = 1.15  -- multiplicative per wheel notch
 local VERTEX_PX = 9     -- handle square size, canvas px (UI size, not world-scaled)
 local ENTITY_PX = 9     -- flat-entity icon size, canvas px — same as VERTEX_PX so they read consistently
@@ -768,11 +773,15 @@ function SectorEditOverlay:_eyedropCell(wx: number, wy: number)
 	self:_adoptTile(self._doc:GetSurfaceTile(layer, sectorId, cx, cy))
 end
 
+-- A cell painted against a sheet PIECE (before its full-sheet entry existed)
+-- is adopted as the matching sheet cell, so the brush and the palette land on
+-- the sheet view rather than a piece the palette no longer lists.
 function SectorEditOverlay:_adoptTile(rec)
 	if not rec then return end
-	self:SetPaintTile(rec.set, rec.tile, rec.rot, rec.flipX, rec.flipY)
+	local setName, tileKey = Tileset.ToSheetKey(rec.set, rec.tile)
+	self:SetPaintTile(setName, tileKey, rec.rot, rec.flipX, rec.flipY)
 	if self._onEyedrop then
-		self._onEyedrop(rec.set, rec.tile)
+		self._onEyedrop(setName, tileKey)
 	end
 end
 
@@ -1876,7 +1885,10 @@ function SectorEditOverlay:_drawTiles(camX, camY, zoom)
 	local minX, minY, maxX, maxY = SectorEditPicking2D.ViewBounds(camX, camY, zoom, CANVAS_W, CANVAS_H)
 
 	for _, rec in ipairs(self._doc:SurfaceTiles(layer)) do
-		local set = Tileset.Get(rec.set)
+		-- ResolveTile, not Get: this draws straight from the DOCUMENT, which
+		-- stores full-sheet cells by sheet coordinates — Compile translates them
+		-- for the gameplay renderers, but nothing translates them here.
+		local set, _, tileKey = Tileset.ResolveTile(rec.set, rec.tile)
 		if set then
 			local x0, y0, x1, y1 = Tileset.CellBounds(set, rec.cx, rec.cy)
 			-- Viewport cull first: the cheapest possible rejection, and the
@@ -1901,7 +1913,10 @@ function SectorEditOverlay:_drawTiles(camX, camY, zoom)
 					-- keeps the editor honest about what the map actually
 					-- looks like, the same reasoning COL_TILE_BASE already
 					-- serves for the no-background case below.
-					local bgSet = layer == "floor" and rec.bg and Tileset.Get(rec.bg.set)
+					local bgSet, bgTile
+					if layer == "floor" and rec.bg then
+						bgSet, _, bgTile = Tileset.ResolveTile(rec.bg.set, rec.bg.tile)
+					end
 					if bgSet then
 						local bgLabel = self._tileBgLabels[lk]
 						if not bgLabel then
@@ -1922,9 +1937,9 @@ function SectorEditOverlay:_drawTiles(camX, camY, zoom)
 							bgLabel.BackgroundTransparency = 0
 							bgLabel.BackgroundColor3       = if bgSet.colorR
 								then Color3.new(bgSet.colorR, bgSet.colorG, bgSet.colorB)
-								else Color3.fromHSV(Tileset.PlaceholderHSV(rec.bg.tile))
+								else Color3.fromHSV(Tileset.PlaceholderHSV(bgTile))
 						else
-							local bpx, bpy, bpw, bph = Tileset.PixelRect(bgSet, rec.bg.tile)
+							local bpx, bpy, bpw, bph = Tileset.PixelRect(bgSet, bgTile)
 							if bpx then
 								bgLabel.Image                  = bgSet.image
 								bgLabel.ImageRectOffset        = Vector2.new(bpx, bpy)
@@ -1962,9 +1977,9 @@ function SectorEditOverlay:_drawTiles(camX, camY, zoom)
 						label.BackgroundTransparency = 0
 						label.BackgroundColor3       = if set.colorR
 							then Color3.new(set.colorR, set.colorG, set.colorB)
-							else Color3.fromHSV(Tileset.PlaceholderHSV(rec.tile))
+							else Color3.fromHSV(Tileset.PlaceholderHSV(tileKey))
 					else
-						local px, py, pw, ph = Tileset.PixelRect(set, rec.tile)
+						local px, py, pw, ph = Tileset.PixelRect(set, tileKey)
 						if px then
 							label.Image                  = set.image
 							label.ImageRectOffset        = Vector2.new(px, py)
@@ -2323,6 +2338,38 @@ end
 function SectorEditOverlay:Update(dt, px, py)
 	if not self._doc then return end
 	self._playerX, self._playerY = px, py
+
+	-- WASD camera pan (top-down editing only — the overlay stays constructed
+	-- but hidden/no-op-visible while FP editing owns the camera via its own
+	-- free-fly WASD, and this would otherwise silently drag the top-down
+	-- camera off-screen while flying around in FP, only to surprise the
+	-- author with a jump back to it later). Skipped while a TextBox has
+	-- focus (property panel fields, the grid-snap box, the keybind search
+	-- box) so typing "w"/"a"/"s"/"d" there doesn't also pan the view — same
+	-- guard-against-overlapping-input-modes discipline paint mode/K-unlock
+	-- already follow elsewhere in this file. Also skipped mid-middle-drag:
+	-- that handler already assigns self._camX/Y directly off the mouse each
+	-- move event, and fighting it with a second continuous writer every
+	-- frame would just judder.
+	if self._container.Visible and not self._panning and not UserInputService:GetFocusedTextBox() then
+		local dx, dy = 0, 0
+		if UserInputService:IsKeyDown(Enum.KeyCode.D) then dx += 1 end
+		if UserInputService:IsKeyDown(Enum.KeyCode.A) then dx -= 1 end
+		if UserInputService:IsKeyDown(Enum.KeyCode.S) then dy += 1 end
+		if UserInputService:IsKeyDown(Enum.KeyCode.W) then dy -= 1 end
+		if dx ~= 0 or dy ~= 0 then
+			if dx ~= 0 and dy ~= 0 then
+				-- Normalize so a diagonal hold isn't sqrt(2)x faster.
+				local inv = 1 / math.sqrt(2)
+				dx *= inv
+				dy *= inv
+			end
+			local move = KEY_PAN_SPEED * dt / self._zoom
+			self._camX += dx * move
+			self._camY += dy * move
+		end
+	end
+
 	self:_redraw()
 end
 

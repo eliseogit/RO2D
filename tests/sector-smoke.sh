@@ -30,6 +30,10 @@ trap 'rm -f "$OUT"' EXIT
 	# sector-asserts.luau rather than the shipped config: a test bound to live
 	# config goes stale every time an artist adds a tile, which is the same trap
 	# the shipped-map magic numbers fell into.
+	# One exception: SectorDocument:Compile resolves SHEET cells through
+	# Tileset.Get, so the stripped Config/Tilesets require needs SOMETHING to
+	# index. An empty registry stands in; sheet tests register fixtures into it.
+	echo 'local Tilesets = {}'
 	echo 'local Tileset = (function()'
 	grep -v "require(script" "$TD/Core/Tileset.luau"
 	echo 'end)()'

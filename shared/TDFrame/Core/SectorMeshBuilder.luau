@@ -634,6 +634,27 @@ function SectorMeshBuilder.Build(map, cfg)
 	for _, g in ipairs(plan.groups) do
 		if #g.tris == 0 then continue end
 		local em = AssetService:CreateEditableMesh()
+		-- CreateEditableMesh returns nil (not an error/throw) when it can't
+		-- satisfy the request — Studio-observed 2026-08-26, exactly at
+		-- plan.liveGroups == EDITABLE_BUDGET (the pre-build warning above only
+		-- fires STRICTLY over budget, so a map sitting exactly at 8 sails
+		-- through it with no warning yet can still fail here). Skipping this
+		-- ONE group and continuing matches the budget-guard comment's own
+		-- stated intent ("degrades rendering rather than corrupting the
+		-- map") at the right granularity: previously this was uncaught, so
+		-- indexing nil on the next line threw, which unwound the WHOLE
+		-- Build() through GameManager's pcall and dropped the ENTIRE map to
+		-- the wedge-blockout fallback over the loss of a single texture group.
+		if not em then
+			warn(string.format(
+				"[TDFrame] %s: CreateEditableMesh failed for group %q — likely over the "
+					.. "actual live-EditableMesh budget this session (EDITABLE_BUDGET=%d is "
+					.. "an estimate, not a promise). Skipping this group; that texture won't "
+					.. "appear, but the rest of the map still builds. Reduce distinct "
+					.. "(texture, light) combinations if this recurs.",
+				map.name, tostring(g.tex or "untextured"), EDITABLE_BUDGET))
+			continue
+		end
 
 		-- Author mesh vertices RELATIVE to the group's bounds center and place
 		-- the part at that center. This is correct under either of the two

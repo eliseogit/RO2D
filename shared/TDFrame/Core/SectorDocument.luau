@@ -1111,6 +1111,29 @@ end
 -- Compile resolves each cell's edge to concrete world endpoints and carries the
 -- painting sector's floorZ — the origin cv counts from. `part` alone then tells
 -- SectorMeshBuilder which of the linedef's quads to lay the cell onto.
+--
+-- SHEET cells (see Tileset.luau's SHEETS section) are translated here too, on
+-- the Compile path only: a cell painted as (sheet, sheet-grid key) leaves as
+-- (piece, piece-local key), so every renderer keeps seeing plain piece
+-- tilesets. `rec` is already a clone (SurfaceTiles/WallTiles), so this never
+-- touches the document — Serialize still exports the sheet key. A sheet cell no
+-- piece covers returns false and is dropped, like a cell whose sector is gone.
+local function resolveSheetRef(ref): boolean
+	local set = Tileset.Get(ref.set)
+	if not Tileset.IsSheet(set) then return true end
+	local _, pieceName, pieceKey = Tileset.ResolveTile(ref.set, ref.tile)
+	if not pieceName then return false end
+	ref.set, ref.tile = pieceName, pieceKey
+	return true
+end
+
+local function resolveSheetCell(rec): boolean
+	if rec.bg and not resolveSheetRef(rec.bg) then
+		rec.bg = nil
+	end
+	return resolveSheetRef(rec)
+end
+
 local function resolveFlatTileLayer(self, layer, docToCompiledIndex)
 	if not self:HasSurfaceTiles(layer) then return nil end
 	local cells = self:SurfaceTiles(layer)
@@ -1118,7 +1141,7 @@ local function resolveFlatTileLayer(self, layer, docToCompiledIndex)
 		local kept = {}
 		for _, rec in ipairs(cells) do
 			local si = docToCompiledIndex[rec.sectorId]
-			if si then
+			if si and resolveSheetCell(rec) then
 				rec.sectorIndex = si
 				kept[#kept + 1] = rec
 			end
@@ -1140,7 +1163,7 @@ local function resolveWallTiles(self, docToCompiledIndex)
 		local si = docToCompiledIndex[rec.sectorId]
 		local sec = self._sectors[rec.sectorId]
 		local loop = sec and (if rec.holeIndex then sec.holes and sec.holes[rec.holeIndex] else sec.loop)
-		if si and loop and loop[rec.edgePos] then
+		if si and loop and loop[rec.edgePos] and resolveSheetCell(rec) then
 			local n = #loop
 			local v1 = self._vertices[loop[rec.edgePos]]
 			local v2 = self._vertices[loop[rec.edgePos % n + 1]]

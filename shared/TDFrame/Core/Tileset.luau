@@ -362,6 +362,211 @@ function Tileset.TileKeys(set): { string }
 	return keys
 end
 
+-- ============================================================
+-- SHEETS: one virtual tileset over several uploaded pieces
+-- ============================================================
+--
+-- A source sheet bigger than Roblox's 1024px upload cap has to be cut into
+-- pieces (tools/atlassplit.py), and each piece is its own Tilesets entry. Cut
+-- lines follow the cap, not the art, so one wall set routinely straddles two or
+-- three pieces — and painting it meant hopping between them in the palette.
+--
+-- A SHEET entry describes the original, uncut sheet instead:
+--
+--   Tilesets["schoolhorror"] = {
+--       name  = "...", cellW = 16, cellH = 16,
+--       sheet = {
+--           cols = 60, rows = 32,              -- the ORIGINAL sheet's tile grid
+--           pieces = {                         -- first match wins
+--               { set = "schoolhorror_1hi_00", col = 2, row = 0 },
+--               { set = "schoolhorror_1",      col = 2, row = 0 },
+--           },
+--           used    = { "..##..", ... },       -- optional, tools/sheetmask.py
+--           regions = { { name, col, row, cols, rows }, ... },  -- optional
+--       },
+--   }
+--
+-- A piece covers the sheet rect starting at its (col, row), sized by that
+-- piece's OWN grid (Tileset.Grid) — so a 4x hi-res piece and a 2x piece can
+-- overlap and the earlier one wins, which is how a partially re-exported sheet
+-- is described without re-listing what moved.
+--
+-- Cells painted from a sheet store SHEET coordinates ("r10c5" on the original
+-- grid). SectorDocument:Compile translates them to (piece, piece-local key)
+-- before anything renders, so renderers, mesh grouping and TileSurfaces
+-- template lookup all keep seeing ordinary piece tilesets. The payoff is that
+-- re-cutting or re-scaling a sheet becomes a config edit: stored paint never
+-- names a piece, so it never needs migrating.
+
+function Tileset.IsSheet(set): boolean
+	return type(set) == "table" and type(set.sheet) == "table"
+end
+
+function Tileset.SheetGrid(set): (number, number)
+	return set.sheet.cols or 0, set.sheet.rows or 0
+end
+
+-- Parses an auto-grid key into 0-based (col, row), or nil.
+function Tileset.ParseAutoKey(tileKey: string?): (number?, number?)
+	if type(tileKey) ~= "string" then return nil end
+	local row, col = string.match(tileKey, AUTO_PATTERN)
+	if not row then return nil end
+	return tonumber(col), tonumber(row)
+end
+
+-- The piece covering sheet cell (col, row): its tileset name and the
+-- piece-local auto key. nil when no piece covers it, or when a listed piece is
+-- missing from the registry (Validate reports that case by name).
+function Tileset.SheetPiece(set, col: number, row: number): (string?, string?)
+	for _, piece in ipairs(set.sheet.pieces or {}) do
+		local p = Tileset.Get(piece.set)
+		if p and not Tileset.IsSheet(p) then
+			local lc, lr = col - piece.col, row - piece.row
+			local pc, pr = Tileset.Grid(p)
+			if lc >= 0 and lr >= 0 and lc < pc and lr < pr then
+				return piece.set, Tileset.AutoKey(lc, lr)
+			end
+		end
+	end
+	return nil
+end
+
+-- Resolves a painted (setName, tileKey) to what actually renders it:
+-- (set, setName, tileKey). An ordinary tileset passes straight through; a
+-- sheet resolves to its covering piece. Returns nil for an unknown set, or a
+-- sheet cell no piece covers.
+function Tileset.ResolveTile(setName: string?, tileKey: string?)
+	local set = Tileset.Get(setName)
+	if not set then return nil end
+	if not Tileset.IsSheet(set) then
+		return set, setName, tileKey
+	end
+	local col, row = Tileset.ParseAutoKey(tileKey)
+	if not col then return nil end
+	local pieceName, pieceKey = Tileset.SheetPiece(set, col, row)
+	if not pieceName then return nil end
+	return Tileset.Get(pieceName), pieceName, pieceKey
+end
+
+-- The sheet (if any) that lists `pieceName` as a piece. Iterates the live
+-- registry; nil when the set belongs to no sheet.
+function Tileset.SheetOfPiece(pieceName: string?): string?
+	if not pieceName or not Tilesets then return nil end
+	for name, set in pairs(Tilesets) do
+		if Tileset.IsSheet(set) then
+			for _, piece in ipairs(set.sheet.pieces or {}) do
+				if piece.set == pieceName then
+					return name
+				end
+			end
+		end
+	end
+	return nil
+end
+
+-- Reverse of ResolveTile for cells painted BEFORE their sheet existed (they
+-- store a piece name): (sheetName, sheetKey) for the same spot on the original
+-- sheet. Anything not a sheet piece passes through unchanged. Used by the
+-- eyedropper, so sampling old paint lands the brush — and the palette — on the
+-- sheet. The sheet may resolve that spot to a DIFFERENT piece (a hi-res one
+-- listed earlier); it is the same art, so that is an upgrade, not a change.
+function Tileset.ToSheetKey(setName: string?, tileKey: string?): (string?, string?)
+	local sheetName = Tileset.SheetOfPiece(setName)
+	if not sheetName then return setName, tileKey end
+	local sheet = Tilesets[sheetName]
+	local set = Tileset.Get(setName)
+	local def = set and Tileset.TileDef(set, tileKey)
+	if not def then return setName, tileKey end
+	for _, piece in ipairs(sheet.sheet.pieces) do
+		if piece.set == setName then
+			return sheetName, Tileset.AutoKey(piece.col + def.col, piece.row + def.row)
+		end
+	end
+	return setName, tileKey
+end
+
+-- True when sheet cell (col, row) has art, per the sheet's `used` mask. A sheet
+-- without a mask reports every cell used — the mask only ever hides cells.
+function Tileset.SheetUsed(set, col: number, row: number): boolean
+	local used = set.sheet.used
+	if not used then return true end
+	local line = used[row + 1]
+	return line ~= nil and string.sub(line, col + 1, col + 1) == "#"
+end
+
+-- The config block the editor's X export prints for a sheet's regions, ready
+-- to paste over the matching REGIONS block in Config/Tilesets.luau. Regions are
+-- created in a running playtest, which cannot write source files — this is the
+-- same print-and-paste bridge maps use.
+function Tileset.SerializeSheetRegions(setName: string, set): string
+	local out = {
+		"-- REGIONS:" .. setName .. " — the level editor's X export prints this block;",
+		"-- paste the printed one over this one.",
+		string.format("Tilesets[%q].sheet.regions = {", setName),
+	}
+	for _, r in ipairs(set.sheet.regions or {}) do
+		out[#out + 1] = string.format("\t{ name = %q, col = %d, row = %d, cols = %d, rows = %d },",
+			r.name, r.col, r.row, r.cols, r.rows)
+	end
+	out[#out + 1] = "}"
+	out[#out + 1] = "-- END REGIONS:" .. setName
+	return table.concat(out, "\n")
+end
+
+local function validateSheet(set, bad)
+	local sheet = set.sheet
+	local cols, rows = sheet.cols, sheet.rows
+	if type(cols) ~= "number" or cols < 1 or type(rows) ~= "number" or rows < 1 then
+		bad("sheet.cols/rows must be positive numbers (got %s, %s)", tostring(cols), tostring(rows))
+		return
+	end
+	local cw, ch = Tileset.CellSize(set)
+	if type(sheet.pieces) ~= "table" or #sheet.pieces == 0 then
+		bad("sheet has no pieces")
+	end
+	for i, piece in ipairs(sheet.pieces or {}) do
+		local p = Tileset.Get(piece.set)
+		if not p then
+			bad("piece %d: tileset %q does not exist", i, tostring(piece.set))
+		elseif Tileset.IsSheet(p) then
+			bad("piece %d: %q is itself a sheet", i, piece.set)
+		elseif type(piece.col) ~= "number" or type(piece.row) ~= "number" then
+			bad("piece %d (%s) needs numeric col/row", i, piece.set)
+		else
+			-- Every piece must agree on world cell size, or the same painted
+			-- cell would change footprint depending on which piece renders it.
+			local pw, ph = Tileset.CellSize(p)
+			if pw ~= cw or ph ~= ch then
+				bad("piece %d (%s) has cell size %dx%d, sheet has %dx%d", i, piece.set, pw, ph, cw, ch)
+			end
+			local pc, pr = Tileset.Grid(p)
+			if piece.col < 0 or piece.row < 0 or piece.col + pc > cols or piece.row + pr > rows then
+				bad("piece %d (%s) at (col %d, row %d) overhangs the %dx%d sheet",
+					i, piece.set, piece.col, piece.row, cols, rows)
+			end
+		end
+	end
+	if sheet.used then
+		if #sheet.used ~= rows then
+			bad("sheet.used has %d rows, sheet has %d", #sheet.used, rows)
+		end
+		for i, line in ipairs(sheet.used) do
+			if #line ~= cols then
+				bad("sheet.used row %d is %d chars, sheet has %d cols", i - 1, #line, cols)
+				break
+			end
+		end
+	end
+	for i, r in ipairs(sheet.regions or {}) do
+		if type(r.name) ~= "string" or type(r.col) ~= "number" or type(r.row) ~= "number"
+			or type(r.cols) ~= "number" or type(r.rows) ~= "number" or r.cols < 1 or r.rows < 1 then
+			bad("region %d needs name, col, row, cols, rows", i)
+		elseif r.col < 0 or r.row < 0 or r.col + r.cols > cols or r.row + r.rows > rows then
+			bad("region %q overhangs the %dx%d sheet", r.name, cols, rows)
+		end
+	end
+end
+
 -- ok, { errorStrings }. Structural only — it cannot tell whether the asset id
 -- resolves to a real image, and deliberately does NOT treat a placeholder as an
 -- error (see IsPlaceholder). Called by the palette at open time so a
@@ -376,6 +581,12 @@ function Tileset.Validate(set, setName: string?): (boolean, { string })
 
 	if type(set) ~= "table" then
 		return false, { string.format("[Tileset:%s] not a table", label) }
+	end
+
+	-- A sheet has no image or grid of its own — its pieces do.
+	if Tileset.IsSheet(set) then
+		validateSheet(set, bad)
+		return #errs == 0, errs
 	end
 
 	local tw, th = Tileset.TileSize(set)

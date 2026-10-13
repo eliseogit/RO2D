@@ -4081,6 +4081,141 @@ do
 	run()
 end
 
+-- ============================================================
+-- Sheets: one virtual tileset over several uploaded pieces (Tileset SHEETS).
+-- Fixtures are registered into the harness's empty Tilesets registry and
+-- removed at the end, so nothing here depends on the shipped config.
+-- ============================================================
+do
+	local run = function()
+	-- An 8x4 sheet: a 2x2 hi-res piece over the top-left of a 4x4 piece, and a
+	-- second 4x4 piece to its right. Listing order is priority.
+	Tilesets.fx_hi = { image = "rbxassetid://1", imageW = 128, imageH = 128,
+		tileW = 64, tileH = 64, cellW = 16, cellH = 16, autoGrid = true, tiles = {} }
+	Tilesets.fx_lo = { image = "rbxassetid://2", imageW = 128, imageH = 128,
+		tileW = 32, tileH = 32, cellW = 16, cellH = 16, autoGrid = true, tiles = {} }
+	Tilesets.fx_b = { image = "rbxassetid://3", imageW = 128, imageH = 128,
+		tileW = 32, tileH = 32, cellW = 16, cellH = 16, autoGrid = true, tiles = {} }
+	Tilesets.fx_sheet = { name = "Fixture Sheet", cellW = 16, cellH = 16, sheet = {
+		cols = 8, rows = 4,
+		pieces = {
+			{ set = "fx_hi", col = 0, row = 0 },
+			{ set = "fx_lo", col = 0, row = 0 },
+			{ set = "fx_b",  col = 4, row = 0 },
+		},
+		used = { "########", "#######.", "########", "........" },
+		regions = { { name = "Left \"wall\"", col = 0, row = 0, cols = 4, rows = 3 } },
+	} }
+	local sheet = Tilesets.fx_sheet
+
+	check(Tileset.IsSheet(sheet) and not Tileset.IsSheet(Tilesets.fx_lo),
+		"sheet: IsSheet tells a sheet from an ordinary tileset")
+	local okV, errsV = Tileset.Validate(sheet, "fx_sheet")
+	check(okV, "sheet: a well-formed sheet validates (" .. tostring(errsV[1]) .. ")")
+
+	local p, k = Tileset.SheetPiece(sheet, 1, 1)
+	check(p == "fx_hi" and k == "r1c1", "sheet: an earlier-listed piece wins where pieces overlap")
+	p, k = Tileset.SheetPiece(sheet, 2, 1)
+	check(p == "fx_lo" and k == "r1c2", "sheet: past the hi-res piece, the next piece covers")
+	p, k = Tileset.SheetPiece(sheet, 5, 3)
+	check(p == "fx_b" and k == "r3c1", "sheet: a piece's key is LOCAL to it (sheet col 5 = piece col 1)")
+	check(Tileset.SheetPiece(sheet, 8, 0) == nil, "sheet: a cell no piece covers resolves to nil")
+
+	local rset, rname, rkey = Tileset.ResolveTile("fx_sheet", "r2c6")
+	check(rset == Tilesets.fx_b and rname == "fx_b" and rkey == "r2c2",
+		"sheet: ResolveTile returns the covering piece's set, name and local key")
+	rset, rname, rkey = Tileset.ResolveTile("fx_lo", "r0c0")
+	check(rset == Tilesets.fx_lo and rname == "fx_lo" and rkey == "r0c0",
+		"sheet: ResolveTile passes an ordinary tileset straight through")
+	check(Tileset.ResolveTile("fx_sheet", "notakey") == nil,
+		"sheet: a non-positional key on a sheet resolves to nil")
+
+	local sn, sk = Tileset.ToSheetKey("fx_b", "r0c1")
+	check(sn == "fx_sheet" and sk == "r0c5", "sheet: ToSheetKey maps old piece paint back onto the sheet grid")
+	sn, sk = Tileset.ToSheetKey("fx_lo", "r0c0")
+	check(sn == "fx_sheet" and sk == "r0c0",
+		"sheet: ToSheetKey maps by the piece's OWN offset even where a hi-res piece now wins")
+	sn, sk = Tileset.ToSheetKey("fixture_unrelated", "r0c0")
+	check(sn == "fixture_unrelated" and sk == "r0c0", "sheet: ToSheetKey passes a non-piece through unchanged")
+
+	check(Tileset.SheetUsed(sheet, 0, 0) and not Tileset.SheetUsed(sheet, 7, 1)
+		and not Tileset.SheetUsed(sheet, 0, 3), "sheet: the used mask hides exactly its '.' cells")
+
+	-- Validate: each structural fault is reported, by name.
+	local function firstErr(mut)
+		local s = { cellW = 16, cellH = 16, sheet = table.clone(sheet.sheet) }
+		mut(s.sheet)
+		local ok, errs = Tileset.Validate(s, "bad")
+		return not ok and errs[1] or nil
+	end
+	check(firstErr(function(s) s.pieces = { { set = "nope", col = 0, row = 0 } } end) ~= nil,
+		"sheet: Validate reports a piece missing from the registry")
+	check(firstErr(function(s) s.pieces = { { set = "fx_b", col = 6, row = 0 } } end) ~= nil,
+		"sheet: Validate reports a piece overhanging the sheet")
+	check(firstErr(function(s) s.used = { "########" } end) ~= nil,
+		"sheet: Validate reports a used mask with the wrong row count")
+	check(firstErr(function(s) s.regions = { { name = "x", col = 6, row = 0, cols = 4, rows = 1 } } end) ~= nil,
+		"sheet: Validate reports a region overhanging the sheet")
+	Tilesets.fx_big = { image = "rbxassetid://4", imageW = 128, imageH = 128,
+		tileW = 32, tileH = 32, cellW = 32, cellH = 32, autoGrid = true, tiles = {} }
+	check(firstErr(function(s) s.pieces = { { set = "fx_big", col = 0, row = 0 } } end) ~= nil,
+		"sheet: Validate reports a piece whose world cell size disagrees with the sheet")
+
+	-- Regions print as a pasteable config block that rebuilds the same list.
+	local text = Tileset.SerializeSheetRegions("fx_sheet", sheet)
+	local f = loadstring("local Tilesets = ...\n" .. text .. "\nreturn Tilesets")
+	local rebuilt = f and f({ fx_sheet = { sheet = {} } })
+	local r1 = rebuilt and rebuilt.fx_sheet.sheet.regions[1]
+	check(r1 ~= nil and r1.name == "Left \"wall\"" and r1.col == 0 and r1.cols == 4 and r1.rows == 3,
+		"sheet: SerializeSheetRegions round-trips through Lua, quotes in names included")
+
+	-- Compile translates sheet cells to pieces; the DOCUMENT keeps sheet keys.
+	local d = SectorDocument.new("SheetFixture")
+	local s = d:Sector({ floorZ = 0, ceilZ = 32, floorTex = "f", wallTex = "w",
+		points = { {0,0}, {64,0}, {64,64}, {0,64} } })
+	d:PaintFloorTile(s, 0, 0, { set = "fx_sheet", tile = "r1c1" })
+	d:PaintFloorTile(s, 1, 0, { set = "fx_sheet", tile = "r2c6", bg = { set = "fx_sheet", tile = "r0c2" } })
+	d:PaintFloorTile(s, 2, 0, { set = "fx_sheet", tile = "r0c9" })  -- no piece covers col 9
+	d:PaintFloorTile(s, 3, 0, { set = "fx_lo", tile = "r3c3" })     -- old piece paint, untouched
+	d:PaintWallTile(s, nil, 1, "mid", 0, 0, { set = "fx_sheet", tile = "r0c5" })
+	local compiled = d:Compile()
+	local byCx = {}
+	for _, c in ipairs(compiled.surfaceTiles.floor) do byCx[c.cx] = c end
+	check(byCx[0] and byCx[0].set == "fx_hi" and byCx[0].tile == "r1c1",
+		"sheet compile: a floor cell leaves as its covering piece")
+	check(byCx[1] and byCx[1].set == "fx_b" and byCx[1].tile == "r2c2"
+		and byCx[1].bg and byCx[1].bg.set == "fx_lo" and byCx[1].bg.tile == "r0c2",
+		"sheet compile: a cell's background is translated independently of its foreground")
+	check(byCx[2] == nil, "sheet compile: a cell no piece covers is dropped from the compiled map")
+	check(byCx[3] and byCx[3].set == "fx_lo" and byCx[3].tile == "r3c3",
+		"sheet compile: paint stored against a piece directly is left alone")
+	local wall = compiled.surfaceTiles.wall and compiled.surfaceTiles.wall[1]
+	check(wall and wall.set == "fx_b" and wall.tile == "r0c1", "sheet compile: wall cells translate too")
+	local kept = d:GetSurfaceTile("floor", s, 1, 0)
+	check(kept.set == "fx_sheet" and kept.tile == "r2c6" and kept.bg.set == "fx_sheet",
+		"sheet compile: the document itself still stores sheet keys")
+	check(d:GetSurfaceTile("floor", s, 2, 0) ~= nil,
+		"sheet compile: an uncovered cell survives in the document (report, don't destroy)")
+	local ser = d:Serialize()
+	check(string.find(ser, "\"fx_sheet\"", 1, true) and not string.find(ser, "\"fx_hi\"", 1, true),
+		"sheet compile: Serialize exports sheet keys, never the pieces they resolved to")
+
+	-- Mesh grouping still keys on the PIECE texture — sheets add no groups.
+	local plan = SectorMeshBuilder.BuildPlan(SectorMap.new(compiled))
+	local texes = {}
+	for _, g in ipairs(plan.groups) do
+		if g.tex then texes[g.tex] = (texes[g.tex] or 0) + 1 end
+	end
+	check(texes["rbxassetid://1"] == 1 and texes["rbxassetid://3"] == 1,
+		"sheet mesh: compiled sheet cells group by their piece's atlas texture")
+
+	for _, key in ipairs({ "fx_hi", "fx_lo", "fx_b", "fx_big", "fx_sheet" }) do
+		Tilesets[key] = nil
+	end
+	end
+	run()
+end
+
 if failed then
 	error("SECTOR SMOKE TESTS FAILED")
 end

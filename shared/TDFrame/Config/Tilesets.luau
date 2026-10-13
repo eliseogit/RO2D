@@ -175,6 +175,148 @@ for i, region in ipairs(SCHOOL_REGIONS) do
 	}
 end
 
+-- schoolhorror_1hi_00/_10 — schoolhorror_1's TOP HALF (source tile cols 2-15,
+-- rows 0-7) re-exported at 4x instead of 2x (2026-08-26), doubling texel
+-- density to 8/world-px. schoolhorror_1's own 14x16-tile region at 4x is
+-- 1792x2048px, over Roblox's 1024 cap, so it split into a 2x2 grid — but only
+-- the TOP half's two pieces are kept at 4x here. Regenerate with:
+--   python3 tools/atlassplit.py <cropped-to-schoolhorror_1's-region>.png \
+--       out/schoolhorror_1hi --tile 32 --scale 4 --no-crop
+--
+-- cellW/cellH = 16, NOT the 32 atlassplit.py prints by default (its own
+-- generic "cellW = source tile size" assumption) — every other tileset here
+-- fixes cellW at 16 regardless of source tile size; using 32 would double the
+-- world size of every cell painted with this art.
+--
+-- WHY ONLY THE TOP HALF: the bottom half's two pieces (_01/_11 in the 2x2
+-- split) were built and shipped too (2026-08-26), but Studio testing hit
+-- SectorMeshBuilder's live-EditableMesh budget hard — SchoolMap went from 5
+-- groups (pre-upscale) to 8 with all four hi-res pieces, and a real session
+-- landed at a ceiling of 7, sometimes less. Reverted _01/_11 back to sharing
+-- the ORIGINAL 2x schoolhorror_1 piece below (its id was never deleted from
+-- Roblox, just unreferenced — no new upload needed) to bring SchoolMap back
+-- to 7 groups with real margin. _00/_10 cover 330 of 425 painted placements
+-- (78%) so this keeps the sharpest art where it's actually used most; revisit
+-- if EDITABLE_BUDGET ever gets real headroom (fewer OTHER groups, or a higher
+-- verified platform cap).
+--
+-- Old-schoolhorror_1 (14x16 grid) -> new-piece tile key mapping, for anything
+-- that still needs to translate an r<row>c<col>: 2x2 split at old-local col 7
+-- / row 8 — top-left (_00) keeps (row,col); top-right (_10) subtracts 7 from
+-- col. (Bottom-left/bottom-right would subtract 8 from row, and 8+7
+-- respectively, but those two pieces were reverted — see above.)
+-- SchoolMap.luau's placements were migrated this way, pixel-verified against
+-- the real split pieces before the migration ran, in the same pass that
+-- added this block.
+Tilesets["schoolhorror_1hi_00"] = {
+	name     = "School Horror 1hi (top-left)  (cols 2-8, rows 0-7)",
+	image    = "rbxassetid://80124242191352",
+	imageW   = 896,
+	imageH   = 1024,
+	tileW    = 128,  -- atlas px per tile (32px source, exported 4x)
+	tileH    = 128,
+	cellW    = 16,   -- WORLD px per painted cell — matches every other tileset here
+	cellH    = 16,
+	autoGrid = true, -- 7x8 = 56 cells, paintable as r<row>c<col>
+	tiles    = {},
+}
+Tilesets["schoolhorror_1hi_10"] = {
+	name     = "School Horror 1hi (top-right)  (cols 9-15, rows 0-7)",
+	image    = "rbxassetid://131743657255685",
+	imageW   = 896,
+	imageH   = 1024,
+	tileW    = 128,
+	tileH    = 128,
+	cellW    = 16,
+	cellH    = 16,
+	autoGrid = true,
+	tiles    = {},
+}
+-- schoolhorror — the WHOLE original sheet as ONE paintable tileset. This is
+-- what the palette shows: the source art in its own 60x32 layout, so a wall
+-- set is found where it is drawn instead of scattered across the pieces above.
+-- The pieces stay exactly as they are (they are what gets uploaded and
+-- rendered); this entry only says where each one sits on the original grid.
+-- See Core/Tileset.luau's SHEETS section for how a painted sheet cell resolves.
+--
+-- Piece ORDER is priority: the 4x hi-res top half is listed before the 2x
+-- schoolhorror_1 it overlaps, so sheet rows 0-7 of cols 2-15 render hi-res and
+-- rows 8-15 fall through to the 2x piece — the same split SchoolMap uses today.
+-- Re-cut or re-scale the sheet by editing this list; painted cells store sheet
+-- coordinates, so nothing already painted needs migrating.
+--
+-- `used` hides empty cells in the palette (a running game can't read pixels
+-- out of an uploaded image). Regenerate after editing the source art with:
+--   python3 tools/sheetmask.py "Horror School CLIP FILE v1.4.png" --tile 32
+--
+-- The schoolhorror_N / _1hi_* entries are hidden from the palette's tileset
+-- cycler (they belong to this sheet) but still resolve, so cells painted
+-- against them before this existed keep rendering. Alt+click on one moves the
+-- brush onto this sheet.
+Tilesets["schoolhorror"] = {
+	name  = "School Horror (full sheet)",
+	cellW = 16,
+	cellH = 16,
+	sheet = {
+		cols = 60,
+		rows = 32,
+		pieces = {
+			{ set = "schoolhorror_1hi_00", col = 2,  row = 0 },
+			{ set = "schoolhorror_1hi_10", col = 9,  row = 0 },
+			{ set = "schoolhorror_1",      col = 2,  row = 0 },
+			{ set = "schoolhorror_2",      col = 16, row = 0 },
+			{ set = "schoolhorror_3",      col = 30, row = 0 },
+			{ set = "schoolhorror_4",      col = 44, row = 0 },
+			{ set = "schoolhorror_5",      col = 2,  row = 16 },
+			{ set = "schoolhorror_6",      col = 16, row = 16 },
+			{ set = "schoolhorror_7",      col = 30, row = 16 },
+			{ set = "schoolhorror_8",      col = 44, row = 16 },
+		},
+		-- 1187 of 1920 cells have art.
+		used = {
+		"..##############################..########################..",
+		"..##############################..########################..",
+		"..#######.##########.###########..#######.######..####..##..",
+		"..#######.##########.###########..#######.######..####..##..",
+		"..#..######..##.........####......##....#.#..#..............",
+		"..##.######.##########.#####.###..#########.##.#######......",
+		"..##.######.##########.###.#.####.#########.##.#######......",
+		"..#..........##.######..##.#.###..#.##.......#.#######......",
+		"..#######################.........############.#######......",
+		"..#######################.####.###############.#######......",
+		"..#######################.####.###############.#######......",
+		"..#######################.####.###############.#######......",
+		"..#######################.####.###############.#######......",
+		"............................................................",
+		"...............#######....########............########......",
+		"..############.#######....########.##.##..##.#########......",
+		"..############.##.........########.##.##...###########......",
+		"..######.#####............########.##.##..############......",
+		"..######.#####.########.................######.#######......",
+		"..#..........#...####.....########....################......",
+		"..##........##.###.#####..########.#.#.##..###########......",
+		"..##........##.###.#####..########.#.####.############......",
+		"..#..........#.#########..########.....#..#.................",
+		"..############....######..........############.#######......",
+		"..############.###..###..########.############.#######......",
+		"..############.#.#####...########.############.#######......",
+		"..############.####.####.########.############.#######......",
+		"..############.####.####.#############.####....#######......",
+		"...................##..#####...#.###########...#######......",
+		"...##.##..######################.###########...#######......",
+		"...##.##..######################......#....#................",
+		"....................#####.##................................",
+		},
+		regions = {},
+	},
+}
+
+-- REGIONS:schoolhorror — the level editor's X export prints this block;
+-- paste the printed one over this one.
+Tilesets["schoolhorror"].sheet.regions = {
+}
+-- END REGIONS:schoolhorror
+
 -- Starter placeholder set: a 8x8 grid of 16px tiles. Every key here is real
 -- and paintable today (rendering falls back to the checker until `image` is
 -- pointed at finished art), so the editor is usable before any atlas is drawn.

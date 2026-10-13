@@ -42,6 +42,7 @@ local SectorEditDefaults = require(TDFrame.Core.SectorEditDefaults)
 local SectorPicking3D    = require(TDFrame.Core.SectorPicking3D)
 local SectorEditPanel    = require(TDFrame.Core.SectorEditPanel)
 local SectorTilePalette  = require(TDFrame.Core.SectorTilePalette)
+local SectorKeyLegend    = require(TDFrame.Core.SectorKeyLegend)
 local SectorMinimap      = require(TDFrame.Core.SectorMinimap)
 local DialogueBox        = require(TDFrame.Core.DialogueBox)
 local InteractionHandler = require(TDFrame.Core.InteractionHandler)
@@ -62,6 +63,8 @@ local SectorFlat     = require(TDFrame.World.SectorFlat)
 local SectorStep     = require(TDFrame.World.SectorStep)
 local SectorGauntlet = require(TDFrame.World.SectorGauntlet)
 local SchoolMap      = require(TDFrame.World.SchoolMap)
+local SchoolMap_MainFloor1 = require(TDFrame.World.SchoolMap_MainFloor1)
+local SchoolMap_Classroom1 = require(TDFrame.World.SchoolMap_Classroom1)
 -- Client-only module (StarterPlayerScripts.Client.TDFrame, replicated to
 -- PlayerScripts). GameManager is required from init.client.luau, so LocalPlayer
 -- is valid here.
@@ -267,7 +270,10 @@ function GameManager.Init()
 	-- for the level editor, indexed identically to sectorMaps.
 	local sectorMaps = {}
 	local mapDocuments = {}
-	for _, mapData in ipairs({ SectorFlat, SectorStep, SectorGauntlet, SchoolMap }) do
+	for _, mapData in ipairs({
+		SectorFlat, SectorStep, SectorGauntlet, SchoolMap,
+		SchoolMap_MainFloor1, SchoolMap_Classroom1,
+	}) do
 		local ok, result = pcall(SectorMap.new, mapData)
 		if ok then
 			sectorMaps[#sectorMaps + 1] = result
@@ -878,56 +884,13 @@ function GameManager.Init()
 	editorBanner.Visible                = false
 	editorBanner.Parent                 = screenGui
 
-	-- Always-visible keybind legend (per explicit user request — "somewhere
-	-- that shows what the keys do", not just code comments). Static text, no
-	-- per-frame updates needed; shown/hidden alongside editorBanner's own
-	-- Visible lifecycle in "editing"'s onEnter/onExit, positioned below it so
-	-- the two never overlap.
-	local editorKeyLegend = Instance.new("TextLabel")
-	editorKeyLegend.Size                   = UDim2.fromScale(0.22, 0.44)
-	editorKeyLegend.Position               = UDim2.fromScale(0.02, 0.08)
-	editorKeyLegend.BackgroundColor3       = Color3.fromRGB(20, 20, 25)
-	editorKeyLegend.BackgroundTransparency = 0.2
-	editorKeyLegend.BorderSizePixel        = 0
-	editorKeyLegend.TextColor3             = Color3.fromRGB(220, 220, 220)
-	editorKeyLegend.Font                   = Enum.Font.Code
-	editorKeyLegend.TextSize               = 12
-	editorKeyLegend.TextXAlignment         = Enum.TextXAlignment.Left
-	editorKeyLegend.TextYAlignment         = Enum.TextYAlignment.Top
-	editorKeyLegend.Text                   = table.concat({
-		"  B: exit editor   G: swap view",
-		"  K: unlock mouse (FP)",
-		"  X: export map    T: minimap",
-		"  M: map viewer",
-		"  -- create/edit --",
-		"  V: draw sector (U cancel/Bksp undo)",
-		"  H: draw hole/pillar (U cancel/Bksp undo)",
-		"  R: draw room — paired hole,",
-		"     independently editable (pits/short walls)",
-		"  1: object      2: emitter",
-		"  3: interactable  4: exit",
-		"  5: decal (floor/wall)  6: sound",
-		"  7: camera cue",
-		"  J: split selected edge",
-		"  Shift+click: multi-select",
-		"    (click+drag any selected item to move all)",
-		"  C: copy selected   P: paste at cursor",
-		"  Delete: delete selected",
-		"  -- surface paint (both views) --",
-		"  Y: toggle paint (palette on right)",
-		"  L: layer — floor / ceiling / wall / floor bg",
-		"     floor bg: tile behind an existing floor tile's",
-		"     own transparent margin (needs one there first)",
-		"  Shift+L: clip to sector on/off",
-		"     off = draw past edges + over void (2-D)",
-		"     2-D: click/drag (floor + ceiling)",
-		"     FP:  hold click, aim at that surface",
-		"     walls are FP-only",
-		"     Shift: erase   Alt: eyedrop",
-	}, "\n")
-	editorKeyLegend.ZIndex                 = 70
-	editorKeyLegend.Visible                = false
-	editorKeyLegend.Parent                 = screenGui
+	-- Searchable keybind reference (per explicit user request — "somewhere
+	-- that shows what the keys do", plus a way to find one without reading
+	-- the whole list). Collapses to a slim bar, expands on click or the
+	-- Slash keybind (see the central InputBegan dispatch below); shown/hidden
+	-- alongside editorBanner's own Visible lifecycle in "editing"'s
+	-- onEnter/onExit.
+	local keyLegend = SectorKeyLegend.new(screenGui)
 
 	-- Grid-snap control (per explicit user request — "allow me to snap to
 	-- grid with the tiles and allow me to change it such that if I set it to
@@ -940,7 +903,7 @@ function GameManager.Init()
 	local gridControl = Instance.new("Frame")
 	gridControl.Name                   = "GridControl"
 	gridControl.Size                   = UDim2.fromScale(0.22, 0.04)
-	gridControl.Position               = UDim2.fromScale(0.02, 0.55)
+	gridControl.Position               = UDim2.fromScale(0.02, 0.14)
 	gridControl.BackgroundColor3       = Color3.fromRGB(20, 20, 25)
 	gridControl.BackgroundTransparency = 0.2
 	gridControl.BorderSizePixel        = 0
@@ -1692,7 +1655,7 @@ function GameManager.Init()
 				end
 				editorBanner.Visible = true
 				editorBanner.Text = "  EDITING MODE — B to exit"  -- clear any stale pick text from a prior FP session
-				editorKeyLegend.Visible = true
+				keyLegend:SetActive(true)
 				gridControl.Visible = true
 				gridBox.Text = tostring(editOverlay:GetGridSize())
 				editPanel:SetDocument(currentDocument)
@@ -1725,7 +1688,7 @@ function GameManager.Init()
 					billboards = nil
 				end
 				editorBanner.Visible = false
-				editorKeyLegend.Visible = false
+				keyLegend:SetActive(false)
 				gridControl.Visible = false
 				-- Paint mode is per-editing-session, not a persistent
 				-- preference: leaving it armed would mean the next B press
@@ -2124,8 +2087,26 @@ function GameManager.Init()
 			-- copy-paste bridge to that.
 			if cur == "editing" then
 				print("[TDFrame] === Export: " .. currentMap.name .. " ===")
+				-- SectorDocument:Serialize() deliberately omits this line — its
+				-- own headless round-trip test (sector-serialize-roundtrip.sh)
+				-- splices the raw output into an inlined-module harness with
+				-- SectorDocument already in scope, and a require(script...) line
+				-- would error the instant `script` doesn't exist outside Roblox.
+				-- Printed here instead, so the FULL block between the markers is
+				-- a complete, paste-as-a-whole-file World/*.luau — for a brand
+				-- new map (nothing to "keep" from an existing file) just as much
+				-- as for re-exporting an existing one.
+				print("local SectorDocument = require(script.Parent.Parent.Core.SectorDocument)")
 				print(currentDocument:Serialize())
 				print("[TDFrame] === End Export ===")
+				-- Palette regions changed this session, if any — a separate
+				-- block because they belong in Config/Tilesets.luau, not the
+				-- map file.
+				for _, block in ipairs(tilePalette:RegionExports()) do
+					print("[TDFrame] === Tileset regions (paste into Config/Tilesets.luau) ===")
+					print(block)
+					print("[TDFrame] === End Tileset regions ===")
+				end
 			end
 		elseif input.KeyCode == Enum.KeyCode.T then
 			-- HUD minimap toggle (not Studio-gated — a normal-play feature).
@@ -2222,6 +2203,19 @@ function GameManager.Init()
 		elseif input.KeyCode == Enum.KeyCode.J and IS_STUDIO then
 			if cur == "editing" and viewMode == "fp" then
 				splitSelectedEdgeFp()
+			end
+		elseif input.KeyCode == Enum.KeyCode.Slash and IS_STUDIO then
+			-- Toggle the keybind reference. Slash, not a letter: every unclaimed
+			-- letter this file's other comments track (E/I/O/Z) risks the same
+			-- default-camera-binding class of conflict O/I already hit once
+			-- (see the ContextActionService note below), and "/" to open search
+			-- is the same convention most editors/chat apps already use.
+			if cur == "editing" then
+				keyLegend:Toggle()
+			end
+		elseif input.KeyCode == Enum.KeyCode.Escape and IS_STUDIO then
+			if cur == "editing" and keyLegend:IsOpen() then
+				keyLegend:Close()
 			end
 		end
 	end)
